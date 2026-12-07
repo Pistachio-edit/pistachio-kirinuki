@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
+
+import pytest
 
 from clipcaption.identity import get_identity
 
@@ -19,6 +22,7 @@ def test_names_come_from_identity():
     assert "build" in path.parts  # git 에 올라가지 않는 곳에 만든다
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Mac 전용 개발 도구 (AppleScript)")
 def test_applescript_quotes_paths():
     repo = Path('/tmp/my "repo" folder')
     script = launcher.applescript_text(repo, "/opt/uv bin/uv", Path("/tmp/log file.log"))

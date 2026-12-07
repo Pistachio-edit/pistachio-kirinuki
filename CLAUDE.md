@@ -25,7 +25,8 @@
 |---|---|---|---|
 | 0 | 완료 | 2026-12-07 | 폴더 구조, 이름 설정 파일, 내부 ID, 기술 스택, MIT 라이선스 |
 | 1 | 완료 | 2026-12-07 | UXP 시험판. 연결은 `localhost`만 됨, 자막 올리기는 반자동(원본 모니터 [덮어쓰기] 한 번), 겹침은 먼저 시작한 클립 우선 — SPEC 2장·4.3에 기록 |
-| 2 | 다음 차례 | | 엔진 기본: 오디오 → WhisperX → SRT. 시작 전 GitHub 연결·커밋 작성자 이메일 교체 |
+| 2 | 사용자 확인 대기 | 2026-12-07 | 명령줄 `clipcaption-engine transcribe` → SRT. 테스트 영상 8분 16초 → 약 2분, 자막 119개. WhisperX 단어 늘어짐을 말소리 구간으로 보정, pyannote 통계 전송 차단. GitHub 연결·자동 테스트(Win/Mac). 남은 것: 사용자가 미리보기 영상으로 자막 타이밍 확인 |
+| 3-1 | 다음 차례 | | 자막 옵션 ①: 언어, 문장부호, 글자 수·줄 수, 줄바꿈, 타이밍 |
 
 ## 폴더 구조
 
@@ -36,6 +37,15 @@ src/clipcaption/    앱 파이썬 코드 (clipcaption = 이름과 무관한 내�
   identity.py         app-identity.toml 읽기 → get_identity()
   common/             공통: 설정, 저장 폴더, 설치 목록, 저장공간, 업데이트 (8·9단계)
   engine/             STT 엔진: 후처리, 내보내기, 로컬 서버 (2~8단계)
+    cli.py              명령줄 실행 (clipcaption-engine)
+    transcribe.py       흐름: ffmpeg 소리 뽑기 → AI 작업 프로세스 → 인식 결과
+    audio.py            ffmpeg 찾기·소리 뽑기
+    envs.py             AI 엔진별 가상환경 만들기·확인 (uv)
+    env_definitions/    엔진별 설치 목록 (pyproject.toml + uv.lock, 버전 고정)
+    workers/            엔진 환경에서 실행되는 AI 작업 프로세스 (앱 코드를 불러오지 않음)
+    transcript.py       인식 결과 (엔진 공통 모양)
+    cues.py             인식 결과 → 자막 블록 (3-1단계에서 옵션 확장)
+    export/             자막 파일 내보내기 (2단계 SRT, 7단계 나머지)
   gui/                앱 화면 PySide6 (9단계)
   downloader/         다운로더 (10단계)
 premiere-plugin/    Premiere UXP 플러그인 (1단계 시험판, 11단계 본체) — 개발 방법은 premiere-plugin/README.md
@@ -44,6 +54,7 @@ build/              빌드 결과·시험 기록 (자동 생성, git에 올리�
 installer/          설치 프로그램 Win/Mac (12단계)
 tests/              자동 테스트 (pytest)
 docs/               기술 스택, Premiere 업데이트 체크리스트 등
+.github/workflows/  GitHub 자동 테스트 (Windows·Mac)
 test-media/         사용자 테스트 영상 — git에 올리지 않음
 ```
 
@@ -54,6 +65,9 @@ test-media/         사용자 테스트 영상 — git에 올리지 않음
 - 자동 테스트 전체: `uv run pytest`
 - 플러그인 빌드: `uv run python scripts/build_premiere_plugin.py` (UXP Developer Tools에서 `build/premiere-plugin/manifest.json`을 Load & Watch)
 - 1단계 테스트 서버: `uv run python scripts/uxp_test_server.py` (진짜 엔진은 8단계)
+- 자막 엔진 (명령줄, 2단계): `uv run clipcaption-engine status` / `install whisperx` / `transcribe <영상> [--model … --language ko --start 1:30 --end 2:00 -o 저장.srt --json 결과.json]`
+  - 엔진 환경·모델·캐시는 저장 폴더(Mac `~/Library/Application Support/clipcaption`)에 생긴다. 테스트 때 위치를 바꾸려면 환경 변수 `CLIPCAPTION_DATA_DIR`.
+  - 진짜 WhisperX 자동 시험(`tests/test_engine_whisperx_real.py`)은 엔진 환경과 모델이 이미 받아져 있을 때만 돈다 (GitHub 자동 테스트에서는 건너뜀).
 - uv 위치: `~/.local/bin/uv` (Python 3.12는 uv가 받아서 관리. 시스템 Python 3.14는 쓰지 않는다)
 - 패키지 추가: `uv add <이름>` (개발용은 `uv add --dev <이름>`) — `uv.lock`도 함께 커밋
 
@@ -68,10 +82,12 @@ test-media/         사용자 테스트 영상 — git에 올리지 않음
 7. **외부 전송 없음.** 사용 기록·통계·오류를 밖으로 보내지 않는다. 인터넷은 SPEC.md 2장 용도에만.
 8. **테스트:** 기능마다 자동 테스트를 함께 만든다. 이전 단계 테스트까지 전부 통과해야 단계 완료. AI 정확도·속도 비교 같은 성능 테스트는 하지 않는다.
 9. **AI 엔진(Whisper / WhisperX / Qwen3-ASR)은 엔진마다 별도 가상환경.** 앱 자체 환경에 torch 같은 AI 라이브러리를 넣지 않는다.
+   AI 라이브러리를 새로 넣거나 버전을 올리면 **스스로 통계를 보내는 기능이 있는지 확인하고 끈다** (예: pyannote — SPEC.md 11장).
 10. 엔진 소개 문구에 추천 표시나 "가장 정확" 같은 비교 표현을 쓰지 않는다 (SPEC.md 3장).
 
 ## git
 
-- 기본 브랜치 `main`. 아직 GitHub에 연결하지 않았다 (2단계에서 연결).
-- 커밋 작성자는 이 저장소 전용 임시값(`noreply@clipcaption.invalid`)이다. 사용자 개인 이메일을 커밋에 넣지 않는다.
-  2단계에서 GitHub에 처음 올리기 전에, 사용자의 GitHub noreply 이메일(`…@users.noreply.github.com`)로 바꾸고 그동안의 커밋 작성자도 함께 고친다.
+- 기본 브랜치 `main`. GitHub 공개 저장소 `Pistachio-edit/pistachio-kirinuki` 에 연결 (2단계). 올리면 GitHub Actions 가 Windows·Mac 에서 자동 테스트를 돌린다 (`.github/workflows/tests.yml`). 결과 확인: `gh run list`.
+- GitHub 도구 `gh` 는 `~/.local/bin/gh` (로그인됨).
+- 커밋 작성자는 GitHub noreply 이메일(`365596958+Pistachio-edit@users.noreply.github.com`, 이 저장소 설정에만 지정). 사용자 개인 이메일을 커밋·코드·문서에 절대 넣지 않는다.
+- 공개 저장소이므로 올리기 전에 변경 내용에 비밀 정보·개인 경로가 없는지 꼭 훑어본다.

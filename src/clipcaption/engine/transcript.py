@@ -1,0 +1,81 @@
+"""AI 엔진이 돌려준 인식 결과 (엔진 공통 모양).
+
+엔진(WhisperX / Whisper / Qwen3-ASR)이 무엇이든 결과는 이 모양으로 맞춘다.
+자막 블록 나누기·후처리·내보내기는 이 모양만 보고 동작한다 (SPEC.md 4.1: 세 엔진 모두 같은 옵션).
+시간은 모두 원본 파일 기준 초.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+# 단어 사이에 띄어쓰기를 하지 않는 언어 (WhisperX 기준) — 글자 하나가 '단어'로 온다
+LANGUAGES_WITHOUT_SPACES = {"ja", "zh", "yue", "th", "lo", "my"}
+
+
+@dataclass
+class Word:
+    text: str
+    start: float | None = None  # 정렬에 실패한 단어(숫자·기호 등)는 시간이 없을 수 있다
+    end: float | None = None
+    score: float | None = None  # AI 신뢰도 0~1 (불확실한 단어 표시용, 9단계)
+
+    @property
+    def has_time(self) -> bool:
+        return self.start is not None and self.end is not None
+
+
+@dataclass
+class Segment:
+    start: float | None
+    end: float | None
+    text: str
+    words: list[Word] = field(default_factory=list)
+
+
+@dataclass
+class Transcript:
+    language: str | None
+    segments: list[Segment]
+    engine: str = ""
+    model: str = ""
+    aligned: bool = False  # 단어 단위 시간 정렬을 했는가
+    info: dict = field(default_factory=dict)  # 장치, 버전 등 참고 정보
+    # 음성 구간 감지(VAD)가 찾은 '말소리가 있는 구간' [(시작, 끝), …] — 시간 순서, 겹침 없음. 모르면 빈 목록
+    speech: list[tuple[float, float]] = field(default_factory=list)
+
+    @property
+    def joins_without_spaces(self) -> bool:
+        return (self.language or "") in LANGUAGES_WITHOUT_SPACES
+
+    def shifted(self, offset: float) -> Transcript:
+        """모든 시간에 offset 초를 더한 사본 (구간만 처리했을 때 원본 파일 기준으로 맞춘다)"""
+
+        def add(value: float | None) -> float | None:
+            return None if value is None else round(value + offset, 3)
+
+        segments = [
+            Segment(
+                start=add(s.start), end=add(s.end), text=s.text,
+                words=[Word(w.text, add(w.start), add(w.end), w.score) for w in s.words],
+            )
+            for s in self.segments
+        ]
+        speech = [(add(a), add(b)) for a, b in self.speech]
+        return Transcript(self.language, segments, self.engine, self.model, self.aligned, dict(self.info), speech)
+
+    @classmethod
+    def from_worker_output(cls, data: dict) -> Transcript:
+        segments = [
+            Segment(
+                start=s.get("start"), end=s.get("end"), text=s.get("text", ""),
+                words=[Word(w.get("word", ""), w.get("start"), w.get("end"), w.get("score")) for w in s.get("words", [])],
+            )
+            for s in data.get("segments", [])
+        ]
+        info = {k: data[k] for k in ("device", "versions", "align_error") if data.get(k) is not None}
+        speech = [(float(a), float(b)) for a, b in data.get("speech", [])]
+        return cls(
+            language=data.get("language"), segments=segments, engine=data.get("engine", ""),
+            model=data.get("model", ""), aligned=bool(data.get("aligned")), info=info, speech=speech,
+        )

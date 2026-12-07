@@ -12,6 +12,9 @@ dependencies = [
     "websockets>=17.4",
 ]
 
+[project.scripts]
+clipcaption-engine = "clipcaption.engine.cli:main"
+
 [dependency-groups]
 dev = [
     "httpx2>=2.18.0",

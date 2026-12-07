@@ -1,0 +1,51 @@
+# 자동 테스트 — 코드를 올릴 때마다 GitHub 의 Windows·Mac 가상 컴퓨터에서 `uv run pytest` 를 돌린다.
+# (SPEC.md 7장: Windows 문제를 미리 잡기 위함. 사용자가 할 일 없음)
+#
+# - AI 모델(수 GB)은 받지 않는다. 진짜 WhisperX 시험(test_engine_whisperx_real.py)은 여기서는 건너뛰고,
+#   개발용 Mac 에서 돈다. 나머지(소리 뽑기, 자막 나누기, SRT, 작업 흐름)는 모두 여기서도 돈다.
+# - 그래픽카드 가속·Premiere·사이트 로그인은 자동 테스트가 안 되므로 13단계에서 확인한다.
+name: 자동 테스트
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10
+
+      - name: ffmpeg 설치 (Mac)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+      - name: ffmpeg 설치 (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
+
+      - name: 앱 환경 만들기
+        run: uv sync --locked
+
+      - name: 자동 테스트
+        run: uv run pytest -ra

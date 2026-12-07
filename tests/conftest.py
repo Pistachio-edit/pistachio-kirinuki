@@ -101,3 +101,47 @@ class PluginJs:
 @pytest.fixture(scope="session")
 def plugin_js() -> PluginJs:
     return PluginJs()
+
+
+# ── 자막 엔진 테스트 도우미 (2단계) ──
+
+
+@pytest.fixture
+def data_dir(tmp_path, monkeypatch) -> Path:
+    """이 프로그램의 저장 폴더를 임시 폴더로 바꾼다 (진짜 저장 폴더를 건드리지 않게)"""
+    from clipcaption.common import paths
+
+    folder = tmp_path / "app-data"
+    monkeypatch.setenv(paths.override_env_var(), str(folder))
+    return folder
+
+
+def make_tone_wav(path: Path, seconds: float, rate: int = 44100, channels: int = 2, freq: float = 440.0) -> Path:
+    """시험용 소리 파일 (사인파) — ffmpeg 없이 만든다"""
+    import math
+    import struct
+    import wave
+
+    frames = bytearray()
+    for i in range(int(seconds * rate)):
+        sample = int(12000 * math.sin(2 * math.pi * freq * i / rate))
+        frames += struct.pack("<h", sample) * channels
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(channels)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(bytes(frames))
+    return path
+
+
+def load_worker(name: str = "whisperx"):
+    """engine/workers/<name>_worker.py 를 모듈로 불러온다 (AI 라이브러리는 불러오지 않는다)"""
+    module_name = f"_worker_{name}"
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    path = REPO_ROOT / "src" / "clipcaption" / "engine" / "workers" / f"{name}_worker.py"
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module

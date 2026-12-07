@@ -1,0 +1,23 @@
+# WhisperX 전용 가상환경 정의 (CLAUDE.md 규칙 9: AI 엔진마다 별도 환경).
+#
+# 앱이 사용자 컴퓨터에 이 환경을 만들 때 쓰는 "설치 목록"이다. 앱 자체 환경과는 완전히 별개다.
+#   - 버전은 uv.lock 에 고정되어 있어, 누구 컴퓨터에서나 같은 버전이 설치된다.
+#   - 버전을 올릴 때: 이 폴더에서 `uv lock --upgrade-package whisperx` → 자동 테스트·실제 실행 확인.
+#   - Windows NVIDIA 가속(CUDA용 torch)은 4단계(그래픽카드 자동 감지)에서 추가한다.
+#     지금은 Windows도 CPU로 실행한다.
+[project]
+name = "clipcaption-env-whisperx"
+version = "1"
+requires-python = "==3.12.*"
+dependencies = [
+    "whisperx==3.8.6",
+]
+
+[tool.uv]
+package = false
+# 지원하는 컴퓨터만 계산한다: Apple Silicon Mac, 64비트 Windows (+ 자동 테스트용 Linux)
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]

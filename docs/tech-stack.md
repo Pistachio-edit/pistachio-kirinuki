@@ -38,6 +38,21 @@ SPEC.md 2장의 "권장 기술 스택"을 그대로 확정했다. 아래 "단계
 - 각 AI 엔진 환경의 파이썬 버전은 그 엔진이 잘 도는 버전으로 2·4단계에서 정한다 (uv가 알아서 받음).
 - 엔진 서버를 어떻게 띄우고 끄는지(같은 실행 파일을 엔진 모드로 실행 등)는 8단계에서 확정.
 
+## AI 엔진 환경 (2단계 확정, 2026-12-07)
+
+| 항목 | 정한 것 |
+|---|---|
+| 환경 정의 | `src/clipcaption/engine/env_definitions/<엔진>/pyproject.toml` + `uv.lock` — 버전을 전부 고정. 사용자 컴퓨터에서 `uv sync --frozen` 으로 똑같이 설치 |
+| 설치 위치 | 저장 폴더 안 `engines/<엔진>/` (가상환경), `python/` (uv 가 받은 파이썬), `cache/uv/` (설치 파일 캐시) — 컴퓨터에 원래 있던 파이썬은 쓰지 않음 (`UV_PYTHON_PREFERENCE=only-managed`) |
+| 모델 위치 | 저장 폴더 안 `models/huggingface/`, `models/torch/`, `models/nltk/`. 이미 받아 둔 모델은 인터넷에 묻지 않고 바로 씀 |
+| 앱 ↔ AI 연결 | 앱이 ffmpeg 로 16kHz 모노 WAV 를 뽑고 → 엔진 환경의 파이썬으로 `engine/workers/<엔진>_worker.py` 를 실행. 요청은 JSON 파일, 진행 상황은 표준 출력 한 줄에 JSON 하나, 결과는 JSON 파일. 작업 프로세스는 앱 코드를 불러오지 않는다 |
+| WhisperX | **whisperx 3.8.6**, Python 3.12, torch 2.8.0, faster-whisper 1.2.1, pyannote-audio 4.2.0. Mac·Windows 모두 CPU (`int8`). Windows NVIDIA 가속(CUDA용 torch)은 4단계 |
+| WhisperX 모델 | 음성 인식: 6종 (SPEC.md 3장). 단어 정렬: WhisperX 기본값 (한국어 `kresnik/wav2vec2-large-xlsr-korean`). 정렬 모델이 없는 언어는 문장 단위 시간으로 자막을 만든다. 음성 구간 감지(VAD) 모델은 WhisperX 안에 들어 있어 따로 받지 않음 |
+| 처음 받는 용량 (WhisperX) | 환경 약 1GB + large-v3-turbo 1.5GB + 한국어 정렬 모델 1.2GB |
+
+- **외부 전송 차단 (규칙 7)**: pyannote-audio 4.x 는 기본값으로 사용 통계를 `otel.pyannote.ai` 로 보낸다. 작업 프로세스가 AI 라이브러리를 불러오기 전에 `PYANNOTE_METRICS_ENABLED=false`, `HF_HUB_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1` 로 끈다 (자동 테스트로 확인). 버전을 올릴 때마다 새 라이브러리에 통계 전송이 생겼는지 확인한다.
+- 버전 올리기: `env_definitions/whisperx/` 에서 `uv lock --upgrade-package whisperx` → 자동 테스트 → 테스트 영상으로 실제 실행.
+
 ## 라이선스: MIT
 
 이 프로그램 코드는 **MIT 라이선스**로 공개한다. 쓰는 오픈소스가 모두 MIT와 함께 쓸 수 있는 라이선스다.

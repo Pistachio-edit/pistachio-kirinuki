@@ -1,0 +1,279 @@
+"""자막 생성 흐름 (engine/transcribe.py) 과 WhisperX 작업 프로세스(workers/whisperx_worker.py).
+
+진짜 AI 는 무겁기 때문에, 여기서는 같은 약속(요청 JSON → 진행 상황 → 결과 JSON)을 지키는
+가짜 작업 프로세스로 흐름을 시험한다. 진짜 WhisperX 실행은 test_engine_whisperx_real.py.
+"""
+
+import json
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from clipcaption.engine import audio, envs
+from clipcaption.engine import transcribe as tr
+from conftest import load_worker, make_tone_wav
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKER_PATH = REPO_ROOT / "src" / "clipcaption" / "engine" / "workers" / "whisperx_worker.py"
+
+needs_ffmpeg = pytest.mark.skipif(audio.find_tool("ffmpeg") is None, reason="ffmpeg 가 없는 컴퓨터")
+
+FAKE_WORKER = textwrap.dedent(
+    """
+    import json, sys, wave
+    request = json.load(open(sys.argv[1], encoding="utf-8"))
+    def emit(**e):
+        print(json.dumps(e, ensure_ascii=False), flush=True)
+    print("라이브러리 경고 같은 글", file=sys.stderr)
+    with wave.open(request["audio"], "rb") as w:
+        seconds = w.getnframes() / w.getframerate()
+        assert (w.getframerate(), w.getnchannels()) == (16000, 1)
+    emit(event="stage", stage="load_model")
+    emit(event="progress", stage="transcribe", percent=50.0)
+    if request.get("language") == "fail":
+        emit(event="error", message="가짜 오류")
+        sys.exit(1)
+    result = {
+        "engine": "whisperx", "model": request["model"], "language": request.get("language") or "ko",
+        "aligned": True, "device": "cpu",
+        "segments": [{"start": 0.2, "end": seconds - 0.2, "text": "안녕 하세요",
+                      "words": [{"word": "안녕", "start": 0.2, "end": 0.6, "score": 0.9},
+                                {"word": "하세요", "start": 0.7, "end": seconds - 0.2, "score": 0.8}]}],
+    }
+    json.dump(result, open(request["output"], "w", encoding="utf-8"), ensure_ascii=False)
+    emit(event="done")
+    """
+)
+
+
+@pytest.fixture
+def fake_engine(data_dir, tmp_path, monkeypatch):
+    """WhisperX 가 설치된 것처럼 하고, 작업 프로세스는 가짜로 바꾼다"""
+    env = envs.WHISPERX
+    env.python.parent.mkdir(parents=True, exist_ok=True)
+    env.python.write_text("")
+    (env.env_dir / envs.INSTALLED_MARKER).write_text(json.dumps({"lock_hash": env.lock_hash()}))
+    script = tmp_path / "fake_worker.py"
+    script.write_text(FAKE_WORKER, encoding="utf-8")
+    monkeypatch.setattr(tr, "worker_command", lambda env, request_file: [sys.executable, "-X", "utf8", str(script), str(request_file)])
+    return env
+
+
+# ── 요청 확인 ──
+
+
+def test_rejects_unknown_model(fake_engine, tmp_path):
+    with pytest.raises(tr.TranscribeError, match="모델 크기"):
+        tr.transcribe(tr.TranscribeRequest(media=tmp_path / "a.wav", model="huge"))
+
+
+def test_rejects_when_engine_not_installed(data_dir, tmp_path):
+    with pytest.raises(tr.TranscribeError, match="설치되어 있지 않습니다"):
+        tr.transcribe(tr.TranscribeRequest(media=tmp_path / "a.wav"))
+
+
+def test_model_list_matches_spec():
+    """SPEC.md 3장의 모델 크기"""
+    assert tr.MODELS["whisperx"] == ["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"]
+    assert tr.DEFAULT_MODEL in tr.MODELS["whisperx"]
+
+
+def test_real_worker_command_is_isolated(data_dir):
+    command = tr.worker_command(envs.WHISPERX, Path("req.json"))
+    assert command[0] == str(envs.WHISPERX.python)
+    assert "-I" in command  # 사용자 컴퓨터의 파이썬 설정에 영향받지 않게
+    assert Path(command[-2]) == WORKER_PATH and WORKER_PATH.is_file()
+
+
+# ── 흐름 (가짜 작업 프로세스) ──
+
+
+@needs_ffmpeg
+def test_transcribe_flow(fake_engine, tmp_path, data_dir):
+    media = make_tone_wav(tmp_path / "소리.wav", 3.0)
+    events = []
+    transcript = tr.transcribe(tr.TranscribeRequest(media=media, language="ko"), on_event=events.append)
+    assert transcript.language == "ko" and transcript.aligned
+    assert [w.text for w in transcript.segments[0].words] == ["안녕", "하세요"]
+    stages = [e.get("stage") for e in events if e["event"] == "stage"]
+    assert stages == ["extract_audio", "load_model"]
+    assert {"event": "progress", "stage": "transcribe", "percent": 50.0} in events
+    assert events[-1] == {"event": "done"}
+    # 임시 작업 폴더(뽑은 소리 등)는 지워진다
+    assert not any((data_dir / "cache" / "jobs").iterdir())
+
+
+@needs_ffmpeg
+def test_transcribe_range_gives_original_file_times(fake_engine, tmp_path):
+    """구간만 처리해도 결과 시간은 원본 파일 기준 (Premiere 클립 in/out 용)"""
+    media = make_tone_wav(tmp_path / "긴 소리.wav", 6.0)
+    transcript = tr.transcribe(tr.TranscribeRequest(media=media, start=2.0, end=5.0))
+    first = transcript.segments[0]
+    assert first.start == pytest.approx(2.2)
+    assert first.words[0].start == pytest.approx(2.2)
+    assert first.end == pytest.approx(4.8, abs=0.05)
+
+
+@needs_ffmpeg
+def test_worker_error_is_reported(fake_engine, tmp_path, data_dir):
+    media = make_tone_wav(tmp_path / "a.wav", 1.0)
+    with pytest.raises(tr.TranscribeError, match="가짜 오류"):
+        tr.transcribe(tr.TranscribeRequest(media=media, language="fail"))
+    assert not any((data_dir / "cache" / "jobs").iterdir())
+
+
+def test_audio_error_becomes_transcribe_error(fake_engine, tmp_path):
+    with pytest.raises(tr.TranscribeError, match="찾을 수 없습니다"):
+        tr.transcribe(tr.TranscribeRequest(media=tmp_path / "없는 파일.mp4"))
+
+
+def test_worker_crash_shows_log_tail(fake_engine, tmp_path, monkeypatch):
+    crash = tmp_path / "crash.py"
+    crash.write_text("import sys\nprint('메모리가 부족합니다', file=sys.stderr)\nsys.exit(3)\n", encoding="utf-8")
+    monkeypatch.setattr(tr, "worker_command", lambda env, request_file: [sys.executable, "-X", "utf8", str(crash), str(request_file)])
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    with pytest.raises(tr.TranscribeError, match="메모리가 부족합니다"):
+        tr.run_worker(fake_engine, {"audio": "x"}, job_dir)
+
+
+# ── 진짜 작업 프로세스 파일 (AI 라이브러리 없이 시험할 수 있는 부분) ──
+
+
+def test_worker_does_not_use_app_code():
+    """작업 프로세스는 AI 환경에서 돌아가므로 앱 코드(clipcaption)를 불러오면 안 된다"""
+    source = WORKER_PATH.read_text(encoding="utf-8")
+    assert "import clipcaption" not in source and "from clipcaption" not in source
+
+
+def test_worker_turns_off_outside_sending_before_loading_ai():
+    """규칙 7: pyannote 사용 통계 전송 등은 AI 라이브러리를 불러오기 전에 끈다"""
+    source = WORKER_PATH.read_text(encoding="utf-8")
+    run_body = source[source.index("def run(") :]
+    assert run_body.index("prepare_environment(") < run_body.index("import whisperx")
+
+
+def test_prepare_environment(tmp_path, monkeypatch):
+    worker = load_worker("whisperx")
+    environ = {"PYANNOTE_METRICS_ENABLED": "true"}
+    monkeypatch.setattr(worker.os, "environ", environ)
+    worker.prepare_environment(tmp_path / "models")
+    assert environ["PYANNOTE_METRICS_ENABLED"] == "false"  # 켜져 있어도 끈다
+    assert environ["HF_HUB_DISABLE_TELEMETRY"] == "1"
+    for key in ("HF_HOME", "TORCH_HOME", "NLTK_DATA"):
+        assert Path(environ[key]).parent == tmp_path / "models"
+        assert Path(environ[key]).is_dir()
+
+
+def test_worker_clean_segments():
+    worker = load_worker("whisperx")
+    raw = [
+        {"start": 0.0, "end": 1.0, "text": " 안녕 2024 ", "words": [
+            {"word": "안녕", "start": 0.0, "end": 0.5, "score": 0.9},
+            {"word": "2024"},  # 정렬 실패 → 시간 없음
+            {"word": "  "},  # 빈 단어는 뺀다
+        ]},
+        {"start": 1.0, "end": float("nan"), "text": "", "words": []},  # 빈 구간은 뺀다
+        {"start": 2.0, "end": 3.0, "text": "끝", "words": [{"word": "끝", "start": 2.0, "end": float("inf")}]},
+    ]
+    cleaned = worker.clean_segments(raw)
+    assert cleaned[0]["text"] == "안녕 2024"
+    assert cleaned[0]["words"] == [
+        {"word": "안녕", "start": 0.0, "end": 0.5, "score": 0.9},
+        {"word": "2024", "start": None, "end": None, "score": None},
+    ]
+    assert len(cleaned) == 2
+    assert cleaned[1]["words"][0]["end"] is None  # 무한대 → 없음
+    json.dumps(cleaned, allow_nan=False)  # 올바른 JSON 으로 저장 가능
+
+
+def test_worker_reports_bad_usage():
+    result = subprocess.run([sys.executable, "-I", "-X", "utf8", str(WORKER_PATH)], capture_output=True, text=True, encoding="utf-8")
+    assert result.returncode == 2
+    assert json.loads(result.stdout.strip())["event"] == "error"
+
+
+def test_worker_reports_errors_as_events(tmp_path):
+    """AI 라이브러리가 없는 환경에서 실행 → 멈추지 않고 오류를 진행 상황 통로로 알린다"""
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps({
+        "audio": str(tmp_path / "a.wav"), "output": str(tmp_path / "out.json"),
+        "model": "tiny", "models_dir": str(tmp_path / "models"),
+    }), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-I", "-X", "utf8", str(WORKER_PATH), str(request)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert result.returncode == 1
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    assert events[-1]["event"] == "error"
+    assert "Traceback" in result.stderr  # 자세한 내용은 표준 오류(기록)로
+    assert "Traceback" not in result.stdout  # 진행 상황 통로는 깨끗하게
+
+
+def test_worker_uses_downloaded_model_without_asking_internet(capsys):
+    """받아 둔 모델이 있으면 인터넷에 묻지 않는다 (cached=True 로 한 번만 부름)"""
+    worker = load_worker("whisperx")
+    calls = []
+    assert worker.load_cached_first(lambda cached: calls.append(cached) or "model") == "model"
+    assert calls == [True]
+    assert "download_model" not in capsys.readouterr().out
+
+
+def test_worker_downloads_when_model_missing(capsys):
+    worker = load_worker("whisperx")
+    calls = []
+
+    def load(cached):
+        calls.append(cached)
+        if cached:
+            raise OSError("not in cache")
+        return "model"
+
+    assert worker.load_cached_first(load) == "model"
+    assert calls == [True, False]
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert {"event": "stage", "stage": "download_model"} in events
+
+
+def test_worker_captures_speech_turns():
+    """WhisperX 가 버리는 '말소리 구간'을 합치기 함수를 감싸서 모은다"""
+    worker = load_worker("whisperx")
+
+    class FakeVad:
+        @staticmethod
+        def merge_chunks(segments, chunk_size, onset, offset):
+            return [{"start": 0.0, "end": 9.0, "segments": [(0.0, 2.0), (3.0, 9.0)]},
+                    {"start": 20.0, "end": 25.0, "segments": [(20.0, 25.0)]}]
+
+    class FakeModel:
+        vad_model = FakeVad()
+
+    model = FakeModel()
+    turns = worker.capture_speech_turns(model)
+    merged = model.vad_model.merge_chunks([], 30, 0.5, 0.363)  # WhisperX 가 부르는 방식
+    assert merged[0]["start"] == 0.0  # 원래 결과는 그대로 돌려준다
+    assert worker.clean_turns(turns) == [[0.0, 2.0], [3.0, 9.0], [20.0, 25.0]]
+
+
+def test_worker_capture_survives_missing_vad():
+    worker = load_worker("whisperx")
+    assert worker.capture_speech_turns(object()) == []
+
+
+def test_worker_clean_turns_sorts_and_merges():
+    worker = load_worker("whisperx")
+    raw = [(5.0, 6.0), (0.0, 1.0), (0.5, 2.0), (7.0, 7.0), (float("nan"), 3.0)]
+    assert worker.clean_turns(raw) == [[0.0, 2.0], [5.0, 6.0]]
+
+
+def test_transcript_keeps_speech_and_shifts_it():
+    from clipcaption.engine.transcript import Transcript
+
+    data = {"language": "ko", "segments": [], "speech": [[0.5, 1.5]], "aligned": True}
+    transcript = Transcript.from_worker_output(data)
+    assert transcript.speech == [(0.5, 1.5)]
+    assert transcript.shifted(10).speech == [(10.5, 11.5)]
