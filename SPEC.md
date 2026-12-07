@@ -61,7 +61,7 @@
 - **내 컴퓨터 안에서의 보안**: 웹브라우저에 열린 아무 웹사이트나 `127.0.0.1`의 엔진에 요청을 보낼 수 있으므로, 엔진은 GUI·UXP가 아닌 곳(웹페이지 등)에서 온 요청을 거부한다 (요청 출처·Host 확인). 엔진 API는 파일 읽기·다운로드를 하므로 꼭 필요하다. (8단계에서 구현)
   - (1단계 기록) UXP가 보내는 요청의 모습: HTTP는 Origin 없음(`null`), User-Agent에 `Adobe UXP Runtime`과 플러그인 ID가 들어 있음. WebSocket은 Origin `file://`. 8단계에서 출처 확인 규칙을 만들 때 참고한다.
 - UXP 패널은 엔진이 꺼져 있으면 "Pistachio kirinuki가 실행 중이 아닙니다" 안내와 **[Pistachio kirinuki 실행] 버튼**을 띄운다 (UXP `launchProcess` 권한으로 앱을 연다. 불가능하면 안내만).
-  - (1단계) 버튼은 앱 열기 주소(`clipcaption://start`)를 연다. 이 주소를 앱에 연결하는 일은 설치 프로그램이 한다 (12단계, Mac은 앱의 Info.plist, Windows는 레지스트리). 1단계에서는 시험용 실행기(`scripts/make_test_launcher.py`)로 확인한다. 처음 누를 때 Premiere가 허락을 묻는다.
+  - (1단계) 버튼은 앱 열기 주소(`clipcaption://start`)를 연다. 이 주소를 앱에 연결하는 일은 설치 프로그램이 한다 (12단계, Mac은 앱의 Info.plist, Windows는 레지스트리). 1단계에서 시험용 실행기(`scripts/make_test_launcher.py`)로 확인했다: 버튼 → Premiere가 허락을 물음 → 허락하면 앱이 켜지고 2초 만에 연결됨.
 - 앱 창을 닫아도 엔진이 계속 동작하도록 **트레이(메뉴 막대) 상주** 옵션과 **컴퓨터 시작 시 자동 실행** 옵션을 둔다 (기본 꺼짐).
 
 ### 기술 스택 (0단계에서 확정 — 상세와 이유: `docs/tech-stack.md`)
