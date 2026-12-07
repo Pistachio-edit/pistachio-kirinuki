@@ -24,7 +24,8 @@
 | 단계 | 상태 | 날짜 | 메모 |
 |---|---|---|---|
 | 0 | 완료 | 2026-12-07 | 폴더 구조, 이름 설정 파일, 내부 ID, 기술 스택, MIT 라이선스 |
-| 1 | 다음 차례 | | UXP 검증 프로토타입 (Premiere Pro 25.6+, UXP Developer Tool 필요) |
+| 1 | 완료 (사용자 확인 대기) | 2026-12-07 | UXP 시험판. 연결은 `localhost`만 됨, 자막 올리기는 반자동(원본 모니터 [덮어쓰기] 한 번), 겹침은 먼저 시작한 클립 우선 — SPEC 2장·4.3에 기록 |
+| 2 | 다음 차례 | | 엔진 기본: 오디오 → WhisperX → SRT. 시작 전 GitHub 연결·커밋 작성자 이메일 교체 |
 
 ## 폴더 구조
 
@@ -37,7 +38,9 @@ src/clipcaption/    앱 파이썬 코드 (clipcaption = 이름과 무관한 내�
   engine/             STT 엔진: 후처리, 내보내기, 로컬 서버 (2~8단계)
   gui/                앱 화면 PySide6 (9단계)
   downloader/         다운로더 (10단계)
-premiere-plugin/    Premiere UXP 플러그인 (1단계 시험판, 11단계 본체)
+premiere-plugin/    Premiere UXP 플러그인 (1단계 시험판, 11단계 본체) — 개발 방법은 premiere-plugin/README.md
+scripts/            개발 도구: 플러그인 빌드, 1단계 테스트 서버, [앱 실행] 시험용 실행기
+build/              빌드 결과·시험 기록 (자동 생성, git에 올리지 않음)
 installer/          설치 프로그램 Win/Mac (12단계)
 tests/              자동 테스트 (pytest)
 docs/               기술 스택, Premiere 업데이트 체크리스트 등
@@ -49,6 +52,8 @@ test-media/         사용자 테스트 영상 — git에 올리지 않음
 ## 명령어
 
 - 자동 테스트 전체: `uv run pytest`
+- 플러그인 빌드: `uv run python scripts/build_premiere_plugin.py` (UXP Developer Tools에서 `build/premiere-plugin/manifest.json`을 Load & Watch)
+- 1단계 테스트 서버: `uv run python scripts/uxp_test_server.py` (진짜 엔진은 8단계)
 - uv 위치: `~/.local/bin/uv` (Python 3.12는 uv가 받아서 관리. 시스템 Python 3.14는 쓰지 않는다)
 - 패키지 추가: `uv add <이름>` (개발용은 `uv add --dev <이름>`) — `uv.lock`도 함께 커밋
 

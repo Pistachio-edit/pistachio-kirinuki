@@ -1,0 +1,103 @@
+"""여러 테스트가 함께 쓰는 도우미.
+
+- load_script(): scripts/ 폴더의 파이썬 파일을 불러온다 (scripts 는 패키지가 아니라서).
+- plugin_js: Premiere 플러그인의 자바스크립트(premiere-plugin/src)를 V8 엔진(mini-racer)으로 실행한다.
+  Premiere 없이 시험할 수 있는 순수 계산(자막 시간, 클립 정리 등)만 대상으로 한다.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+PLUGIN_SRC = REPO_ROOT / "premiere-plugin" / "src"
+
+
+def load_script(name: str):
+    """scripts/<name>.py 를 모듈로 불러온다"""
+    module_name = f"_scripts_{name}"
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    spec = importlib.util.spec_from_file_location(module_name, REPO_ROOT / "scripts" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+# Premiere 안에서만 있는 모듈은 빈 것으로 대신한다 (불러오기만 되면 됨)
+_STUB_MODULES = {
+    "premierepro": "module.exports = {};",
+    "uxp": "module.exports = { host: {}, versions: {} };",
+}
+
+_LOADER = r"""
+globalThis.console = globalThis.console || { log() {}, warn() {}, error() {} };
+function __resolve(from, name) {
+  if (!name.startsWith(".")) return name;
+  const parts = from.split("/").slice(0, -1);
+  for (const seg of name.split("/")) {
+    if (seg === "." || seg === "") continue;
+    if (seg === "..") parts.pop();
+    else parts.push(seg);
+  }
+  let path = parts.join("/");
+  if (!path.startsWith("/")) path = "/" + path;
+  return path.endsWith(".js") ? path : path + ".js";
+}
+const __cache = {};
+function __requireFrom(from) {
+  return (name) => {
+    const path = __resolve(from, name);
+    if (__cache[path]) return __cache[path].exports;
+    const factory = __sources[path];
+    if (!factory) throw new Error("모듈 없음: " + path);
+    const module = { exports: {} };
+    __cache[path] = module;
+    factory(module, module.exports, __requireFrom(path));
+    return module.exports;
+  };
+}
+globalThis.load = __requireFrom("/");
+"""
+
+
+class PluginJs:
+    """플러그인 JS 파일 묶음. call("/lib/srt.js", "formatSrtTime", 1.5) 처럼 쓴다."""
+
+    def __init__(self) -> None:
+        from py_mini_racer import MiniRacer
+
+        from clipcaption.identity import get_identity
+
+        builder = load_script("build_premiere_plugin")
+        sources = {
+            "/" + path.relative_to(PLUGIN_SRC).as_posix(): path.read_text(encoding="utf-8")
+            for path in sorted(PLUGIN_SRC.rglob("*.js"))
+        }
+        sources["/identity.js"] = builder.make_identity_js(get_identity(), "0.0.0-test")
+        sources.update(_STUB_MODULES)
+        factories = ",\n".join(
+            f"{json.dumps(path)}: function (module, exports, require) {{\n{text}\n}}"
+            for path, text in sources.items()
+        )
+        self.ctx = MiniRacer()
+        self.ctx.eval(f"const __sources = {{\n{factories}\n}};\n{_LOADER}")
+
+    def eval(self, expression: str):
+        """자바스크립트 식의 결과를 JSON 으로 받아 파이썬 값으로 돌려준다"""
+        return json.loads(self.ctx.eval(f"JSON.stringify({expression})"))
+
+    def call(self, module: str, func: str, *args):
+        arg_text = ", ".join(json.dumps(a, ensure_ascii=False) for a in args)
+        return self.eval(f"load({json.dumps(module)})[{json.dumps(func)}]({arg_text})")
+
+
+@pytest.fixture(scope="session")
+def plugin_js() -> PluginJs:
+    return PluginJs()

@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header>
+      <div id="app-name" class="app-name"></div>
+      <div class="subtitle">Premiere 연결 시험판 · 1단계</div>
+      <div id="host-info" class="muted"></div>
+    </header>
+
+    <section>
+      <h2>① 앱 연결</h2>
+      <div id="engine-status" class="status pending">앱을 찾는 중…</div>
+      <div class="row">
+        <button id="btn-launch" class="hidden">앱 실행</button>
+        <button id="btn-find">다시 찾기</button>
+      </div>
+      <div class="row">
+        <button id="btn-conn-test">연결 방식 시험</button>
+        <button id="btn-progress-test">진행률 받기 시험</button>
+      </div>
+      <div id="progress" class="progress hidden">
+        <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
+        <div id="progress-text" class="muted"></div>
+      </div>
+      <div id="conn-results" class="results"></div>
+    </section>
+
+    <section>
+      <h2>② 선택한 클립</h2>
+      <p class="hint">타임라인에서 클립을 하나 이상 선택한 뒤 누르세요.</p>
+      <div class="row"><button id="btn-read">선택 클립 읽기</button></div>
+      <div id="clip-results" class="results"></div>
+    </section>
+
+    <section>
+      <h2>③ 테스트 자막 올리기</h2>
+      <p class="hint">선택한 클립의 시험용 자막을 파일 하나로 만들어 원본 모니터에 열고, 재생 위치를 맞춰 둡니다. 그다음 원본 모니터의 [덮어쓰기]를 한 번 누르면 플러그인이 위치를 확인합니다. 실행 취소(⌘Z / Ctrl+Z)로 되돌릴 수 있습니다.</p>
+      <div class="row">
+        <button id="btn-captions">선택 클립에 테스트 자막 올리기</button>
+        <button id="btn-cancel-wait" class="hidden always-on">기다리기 그만</button>
+      </div>
+      <div id="caption-results" class="results"></div>
+    </section>
+
+    <section>
+      <h2>④ 자동 점검</h2>
+      <p class="hint">시험용 프로젝트를 새로 만들어 ②·③을 확인합니다. 중간에 원본 모니터의 [덮어쓰기]를 한 번 눌러 주세요. 테스트 서버가 켜져 있어야 합니다.</p>
+      <div class="row"><button id="btn-selftest">자동 점검 실행</button></div>
+      <div id="selftest-results" class="results"></div>
+    </section>
+
+    <section>
+      <h2>기록</h2>
+      <div id="log" class="log"></div>
+    </section>
+
+    <script src="main.js"></script>
+  </body>
+</html>

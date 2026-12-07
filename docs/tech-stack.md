@@ -10,12 +10,12 @@ SPEC.md 2장의 "권장 기술 스택"을 그대로 확정했다. 아래 "단계
 | 파이썬·패키지 관리 | **uv** | 파이썬 버전과 가상환경을 빠르게 만들고 지움. 앱에도 넣어서 사용자 컴퓨터에 AI 엔진 환경을 만들 때 씀 |
 | 화면 (GUI) | **PySide6** (Qt 6) | Windows·Mac 같은 코드. 라이트·다크 모드, 트레이 지원 |
 | 로그인 창 | **QtWebEngine** (PySide6 포함) | 사이트의 실제 로그인 페이지를 앱 안에서 띄움 |
-| STT 엔진 로컬 서버 | **FastAPI + Uvicorn** | GUI와 Premiere 플러그인이 같은 API(HTTP/WebSocket)를 씀 |
+| STT 엔진 로컬 서버 | **FastAPI + Uvicorn** (+ websockets) | GUI와 Premiere 플러그인이 같은 API(HTTP/WebSocket)를 씀. 1단계에서 테스트 서버로 연결 확인 |
 | 비밀 정보 저장 | **keyring** | Mac 키체인 / Windows 자격 증명 관리자 |
 | 오디오 처리 | **ffmpeg** (외부 프로그램) | 다운로더와 자막 생성이 함께 씀. 설치 버튼으로 받음 |
 | 다운로드 도구 | **yt-dlp**, **streamlink** | 전용 가상환경에 설치 → 공식 최신 버전으로 바로 업데이트 가능. YouTube용 JS 실행 도구(Deno 등)는 10-1단계에서 확인 |
 | Premiere 플러그인 | **JavaScript (UXP)**, manifest v5, Premiere Pro 25.6+ | 별도 빌드 도구 없이 순수 JS. `manifest.json`은 `app-identity.toml`에서 만들어 넣음 |
-| 자동 테스트 | **pytest** (+ 화면 테스트는 9단계에서 pytest-qt) | |
+| 자동 테스트 | **pytest** (+ 화면 테스트는 9단계에서 pytest-qt) | 개발용: **mini-racer**(플러그인 JS를 V8 엔진으로 실행해 시험), **httpx2**(서버 API 시험) |
 | 자동 테스트(Windows) | **GitHub Actions** Windows·Mac 가상 컴퓨터 | 2단계부터 |
 | 실행 파일 만들기 | **PyInstaller** (폴더 방식) | 12단계에서 확정 |
 | 설치 프로그램 | Windows: **Inno Setup** (기능 선택 지원) / Mac: 12단계에서 확정 (.pkg 선택 설치 또는 앱 첫 실행 시 기능 선택) | 12단계에서 확정 |
@@ -46,7 +46,8 @@ SPEC.md 2장의 "권장 기술 스택"을 그대로 확정했다. 아래 "단계
 |---|---|---|
 | Python | PSF | 없음 |
 | PySide6 / Qt / QtWebEngine | LGPLv3 | Qt 파일을 앱에 묶을 때 **따로 교체 가능한 파일로 둔다** (PyInstaller 폴더 방식이면 자동으로 충족). 오픈소스 고지에 포함 |
-| FastAPI / Uvicorn | MIT / BSD-3 | 없음 |
+| FastAPI / Uvicorn / websockets | MIT / BSD-3 / BSD-3 | 없음 |
+| mini-racer, httpx2 (개발·테스트용, 앱에 넣지 않음) | ISC / BSD-3 | 없음 |
 | keyring | MIT | 없음 |
 | uv | MIT 또는 Apache-2.0 | 없음 |
 | PyInstaller | GPLv2 + 예외 조항 | 만든 실행 파일은 어떤 라이선스로든 배포 가능 |
