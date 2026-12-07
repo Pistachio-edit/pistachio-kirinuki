@@ -7,10 +7,17 @@
 
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import dataclass, field
 
 # 단어 사이에 띄어쓰기를 하지 않는 언어 (WhisperX 기준) — 글자 하나가 '단어'로 온다
 LANGUAGES_WITHOUT_SPACES = {"ja", "zh", "yue", "th", "lo", "my"}
+
+
+def clean_text(text: str) -> str:
+    """AI 가 낸 글자에서 깨진 글자를 뺀다. Whisper 는 한 글자를 여러 조각으로 내다가 중간에 끊기면
+    '�'(깨진 글자)를 남길 때가 있다 (2단계 테스트 영상: "뭐뭐뭐뭐뭐뭐뭐뭐�"). 보이지 않는 제어 문자도 뺀다."""
+    return "".join(c for c in str(text or "") if c != "\ufffd" and (c in "\n\t" or unicodedata.category(c) != "Cc"))
 
 
 @dataclass
@@ -68,8 +75,11 @@ class Transcript:
     def from_worker_output(cls, data: dict) -> Transcript:
         segments = [
             Segment(
-                start=s.get("start"), end=s.get("end"), text=s.get("text", ""),
-                words=[Word(w.get("word", ""), w.get("start"), w.get("end"), w.get("score")) for w in s.get("words", [])],
+                start=s.get("start"), end=s.get("end"), text=clean_text(s.get("text", "")),
+                words=[
+                    Word(clean_text(w.get("word", "")), w.get("start"), w.get("end"), w.get("score"))
+                    for w in s.get("words", [])
+                ],
             )
             for s in data.get("segments", [])
         ]

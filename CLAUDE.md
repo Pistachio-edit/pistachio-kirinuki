@@ -25,7 +25,7 @@
 |---|---|---|---|
 | 0 | 완료 | 2026-12-07 | 폴더 구조, 이름 설정 파일, 내부 ID, 기술 스택, MIT 라이선스 |
 | 1 | 완료 | 2026-12-07 | UXP 시험판. 연결은 `localhost`만 됨, 자막 올리기는 반자동(원본 모니터 [덮어쓰기] 한 번), 겹침은 먼저 시작한 클립 우선 — SPEC 2장·4.3에 기록 |
-| 2 | 사용자 확인 대기 | 2026-12-08 | 명령줄 `clipcaption-engine transcribe` → SRT. 테스트 영상 8분 16초 → 약 1분 40초, 자막 145개. 12-08: 사용자가 "타이밍 많이 안 맞음" → 문장 시간은 Whisper가 직접 표시, 그 안에서만 단어 정렬하도록 바꿈(SPEC 3장). 짧은 자막 최소 1초. pyannote 통계 전송 차단. GitHub 연결·자동 테스트(Win/Mac). 남은 것: 사용자가 새 미리보기로 타이밍 확인, GitHub 사용자 이름 변경 여부 |
+| 2 | 사용자 확인 대기 | 2026-12-08 | 명령줄 `clipcaption-engine transcribe` → SRT. 테스트 영상 8분 16초 → 약 1분 40초, 자막 145개. 12-08: 사용자가 "타이밍 많이 안 맞음" → 문장 시간은 Whisper가 직접 표시, 그 안에서만 단어 정렬하도록 바꿈(SPEC 3장). 짧은 자막 최소 1초. pyannote 통계 전송 차단. GitHub 연결·자동 테스트(Win/Mac). 12-08 사용자: "이전보다 훨씬 낫지만 다 맞진 않음, 짧은 외침·일부 문장 빠짐" → 빠짐은 Whisper 특성, 5단계로 미룸(SPEC 3장). GitHub 자동 테스트는 Windows만(Mac은 이 Mac에서). 미리보기는 SRT만, 번호 붙여서. 남은 것: 어긋난 곳 예시 받기, GitHub 사용자 이름 변경 여부 |
 | 3-1 | 다음 차례 | | 자막 옵션 ①: 언어, 문장부호, 글자 수·줄 수, 줄바꿈, 타이밍 |
 
 ## 폴더 구조
@@ -54,7 +54,7 @@ build/              빌드 결과·시험 기록 (자동 생성, git에 올리�
 installer/          설치 프로그램 Win/Mac (12단계)
 tests/              자동 테스트 (pytest)
 docs/               기술 스택, Premiere 업데이트 체크리스트 등
-.github/workflows/  GitHub 자동 테스트 (Windows·Mac)
+.github/workflows/  GitHub 자동 테스트 (Windows. Mac은 Claude가 이 Mac에서 직접)
 test-media/         사용자 테스트 영상 — git에 올리지 않음
 ```
 
@@ -87,7 +87,7 @@ test-media/         사용자 테스트 영상 — git에 올리지 않음
 
 ## git
 
-- 기본 브랜치 `main`. GitHub 공개 저장소 `Pistachio-edit/pistachio-kirinuki` 에 연결 (2단계). 올리면 GitHub Actions 가 Windows·Mac 에서 자동 테스트를 돌린다 (`.github/workflows/tests.yml`). 결과 확인: `gh run list`.
+- 기본 브랜치 `main`. GitHub 공개 저장소 `Pistachio-edit/pistachio-kirinuki` 에 연결 (2단계). 올리면 GitHub Actions 가 Windows 에서 자동 테스트를 돌린다 (Mac 은 올리기 전에 Claude 가 이 Mac 에서 `uv run pytest`) (`.github/workflows/tests.yml`). 결과 확인: `gh run list`.
 - GitHub 도구 `gh` 는 `~/.local/bin/gh` (로그인됨).
 - 커밋 작성자는 GitHub noreply 이메일(`365596958+Pistachio-edit@users.noreply.github.com`, 이 저장소 설정에만 지정). 사용자 개인 이메일을 커밋·코드·문서에 절대 넣지 않는다.
 - 공개 저장소이므로 올리기 전에 변경 내용에 비밀 정보·개인 경로가 없는지 꼭 훑어본다.

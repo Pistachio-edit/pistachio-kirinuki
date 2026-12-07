@@ -16,7 +16,7 @@ SPEC.md 2장의 "권장 기술 스택"을 그대로 확정했다. 아래 "단계
 | 다운로드 도구 | **yt-dlp**, **streamlink** | 전용 가상환경에 설치 → 공식 최신 버전으로 바로 업데이트 가능. YouTube용 JS 실행 도구(Deno 등)는 10-1단계에서 확인 |
 | Premiere 플러그인 | **JavaScript (UXP)**, manifest v5, Premiere Pro 25.6+ | 별도 빌드 도구 없이 순수 JS. `manifest.json`은 `app-identity.toml`에서 만들어 넣음 |
 | 자동 테스트 | **pytest** (+ 화면 테스트는 9단계에서 pytest-qt) | 개발용: **mini-racer**(플러그인 JS를 V8 엔진으로 실행해 시험), **httpx2**(서버 API 시험) |
-| 자동 테스트(Windows) | **GitHub Actions** Windows·Mac 가상 컴퓨터 | 2단계부터 |
+| 자동 테스트(Windows) | **GitHub Actions** Windows 가상 컴퓨터 | 2단계부터. Mac은 Claude가 개발용 Mac에서 직접 돌림 |
 | 실행 파일 만들기 | **PyInstaller** (폴더 방식) | 12단계에서 확정 |
 | 설치 프로그램 | Windows: **Inno Setup** (기능 선택 지원) / Mac: 12단계에서 확정 (.pkg 선택 설치 또는 앱 첫 실행 시 기능 선택) | 12단계에서 확정 |
 

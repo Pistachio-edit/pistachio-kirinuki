@@ -349,3 +349,16 @@ def test_transcript_keeps_speech_and_shifts_it():
     transcript = Transcript.from_worker_output(data)
     assert transcript.speech == [(0.5, 1.5)]
     assert transcript.shifted(10).speech == [(10.5, 11.5)]
+
+
+def test_transcript_removes_broken_characters():
+    """Whisper 가 한 글자를 다 내지 못하고 끊으면 '�' 가 남는다 → 자막에 넣지 않는다"""
+    from clipcaption.engine.transcript import Transcript, clean_text
+
+    assert clean_text("뭐뭐뭐�") == "뭐뭐뭐"
+    assert clean_text("줄\n바꿈\x00") == "줄\n바꿈"
+    data = {"language": "ko", "segments": [
+        {"start": 0.0, "end": 1.0, "text": "뭐뭐�", "words": [{"word": "뭐뭐�", "start": 0.0, "end": 1.0}]},
+    ]}
+    seg = Transcript.from_worker_output(data).segments[0]
+    assert seg.text == "뭐뭐" and seg.words[0].text == "뭐뭐"
