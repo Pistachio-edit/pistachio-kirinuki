@@ -239,29 +239,101 @@ def test_worker_downloads_when_model_missing(capsys):
     assert {"event": "stage", "stage": "download_model"} in events
 
 
-def test_worker_captures_speech_turns():
-    """WhisperX 가 버리는 '말소리 구간'을 합치기 함수를 감싸서 모은다"""
-    worker = load_worker("whisperx")
+class FakeVad:
+    """WhisperX 음성 구간 감지(pyannote)를 흉내: 말소리 구간을 30초 이하 묶음으로"""
 
-    class FakeVad:
-        @staticmethod
-        def merge_chunks(segments, chunk_size, onset, offset):
-            return [{"start": 0.0, "end": 9.0, "segments": [(0.0, 2.0), (3.0, 9.0)]},
-                    {"start": 20.0, "end": 25.0, "segments": [(20.0, 25.0)]}]
+    def __init__(self):
+        self.calls = []
+
+    @staticmethod
+    def preprocess_audio(audio):
+        return ("waveform", len(audio))
+
+    def __call__(self, data):
+        self.calls.append(("detect", data["sample_rate"]))
+        return "found"
+
+    def merge_chunks(self, found, chunk_size, onset, offset):
+        self.calls.append(("merge", found, chunk_size, onset, offset))
+        return [{"start": 0.0, "end": 9.0, "segments": [(0.0, 2.0), (3.0, 9.0)]},
+                {"start": 20.0, "end": 25.0, "segments": [(20.0, 25.0)]}]
+
+
+def test_worker_finds_speech_chunks_like_whisperx():
+    """WhisperX 와 같은 방법(같은 설정값)으로 말소리 묶음을 만든다"""
+    worker = load_worker("whisperx")
 
     class FakeModel:
         vad_model = FakeVad()
+        _vad_params = {"vad_onset": 0.5, "vad_offset": 0.363}
 
     model = FakeModel()
-    turns = worker.capture_speech_turns(model)
-    merged = model.vad_model.merge_chunks([], 30, 0.5, 0.363)  # WhisperX 가 부르는 방식
-    assert merged[0]["start"] == 0.0  # 원래 결과는 그대로 돌려준다
-    assert worker.clean_turns(turns) == [[0.0, 2.0], [3.0, 9.0], [20.0, 25.0]]
+    chunks = worker.find_speech_chunks(model, [0.0] * 16000)
+    assert [c["start"] for c in chunks] == [0.0, 20.0]
+    assert model.vad_model.calls == [("detect", 16000), ("merge", "found", 30, 0.5, 0.363)]
+    assert worker.clean_turns(worker.speech_turns(chunks)) == [[0.0, 2.0], [3.0, 9.0], [20.0, 25.0]]
 
 
-def test_worker_capture_survives_missing_vad():
+def test_worker_speech_turns_of_no_chunks():
     worker = load_worker("whisperx")
-    assert worker.capture_speech_turns(object()) == []
+    assert worker.speech_turns([]) == []
+    assert worker.speech_turns([{"start": 0.0, "end": 1.0}]) == []
+
+
+class FakeBatched:
+    """faster-whisper 의 BatchedInferencePipeline 흉내 — 넘겨받은 설정을 기록한다"""
+
+    calls: list = []
+
+    def __init__(self, model):
+        self.model = model
+
+    def transcribe(self, audio, **options):
+        from types import SimpleNamespace as NS
+
+        FakeBatched.calls.append(options)
+        segments = [
+            NS(start=c["start"] + 0.5, end=c["end"] - 0.5, text=f" 말 {c['start']:g}",
+               words=[NS(word=" 말", start=c["start"] + 0.5, end=c["start"] + 1.0, probability=0.9)])
+            for c in options["clip_timestamps"]
+        ]
+        return iter(segments), NS(language=options["language"] or "ko")
+
+
+def test_worker_transcribes_chunks_with_timestamps(monkeypatch):
+    """Whisper 가 문장마다 시간을 표시하게 하고(시간 표시 켬), 단어 시간도 받는다.
+    묶음은 batch_size 개씩 나눠 넘기고, 처음 감지한 언어를 계속 쓴다."""
+    import types
+
+    worker = load_worker("whisperx")
+    FakeBatched.calls = []
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(BatchedInferencePipeline=FakeBatched))
+
+    class FakeModel:
+        model = "whisper"
+
+    chunks = [{"start": float(t), "end": float(t) + 5} for t in (0, 10, 20)] + [{"start": 40.0, "end": 40.0}]
+    progress = []
+    segments, language = worker.transcribe_chunks(FakeModel(), "audio", chunks, None, 2, on_progress=progress.append)
+
+    assert language == "ko"
+    assert [c["language"] for c in FakeBatched.calls] == [None, "ko"]  # 두 번째부터 감지한 언어
+    assert [len(c["clip_timestamps"]) for c in FakeBatched.calls] == [2, 1]  # 길이 0 인 묶음은 뺌
+    assert all(c["without_timestamps"] is False and c["word_timestamps"] is True for c in FakeBatched.calls)
+    assert progress[-1] == 100.0 and progress == sorted(progress)
+    assert segments[0] == {"start": 0.5, "end": 4.5, "text": " 말 0",
+                           "words": [{"word": " 말", "start": 0.5, "end": 1.0, "score": 0.9}]}
+    assert [s["start"] for s in segments] == [0.5, 10.5, 20.5]
+
+
+def test_worker_transcribes_nothing_without_speech(monkeypatch):
+    import types
+
+    worker = load_worker("whisperx")
+    FakeBatched.calls = []
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(BatchedInferencePipeline=FakeBatched))
+    assert worker.transcribe_chunks(object(), "audio", [], "ko", 8) == ([], "ko")
+    assert FakeBatched.calls == []
 
 
 def test_worker_clean_turns_sorts_and_merges():

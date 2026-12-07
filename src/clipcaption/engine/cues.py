@@ -34,7 +34,9 @@ class CueOptions:
     max_chars_per_line: int | None = None  # None → 언어별 기본값
     max_lines: int = 2
     pause_split: float = 1.0  # 말 사이가 이 초 이상 비면 새 자막
-    min_duration: float = 0.5  # 자막이 최소 이 초는 보이게 (다음 자막과 겹치지 않는 범위에서)
+    # 자막이 최소 이 초는 보이게 (다음 자막과 겹치지 않는 범위에서). 단어 정렬은 단어를 0.2초 안팎으로
+    # 짧게 잡아서, 이게 없으면 짧은 말("오케이")의 자막이 읽기도 전에 사라진다.
+    min_duration: float = 1.0
 
 
 def default_max_chars(language: str | None) -> int:

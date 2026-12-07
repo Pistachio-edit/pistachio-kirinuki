@@ -145,6 +145,17 @@ def test_fix_timing_short_cue_does_not_run_into_next():
     assert cues[0].end == 1.3
 
 
+def test_short_cue_stays_readable_by_default():
+    """기본값: 짧은 말도 1초는 보인다 (다음 자막이 그 전에 시작하면 거기까지만)"""
+    transcript = Transcript("ko", [
+        Segment(1.0, 1.3, "오케이", words_from([("오케이", 1.0, 1.3)])),
+        Segment(5.0, 5.2, "어", words_from([("어", 5.0, 5.2)])),
+        Segment(5.6, 6.0, "가자", words_from([("가자", 5.6, 6.0)])),
+    ])
+    cues = build_cues(transcript)
+    assert [(c.start, c.end) for c in cues] == [(1.0, 2.0), (5.0, 5.6), (5.6, 6.6)]
+
+
 def test_fix_timing_same_start_still_positive_length():
     cues = fix_timing([Cue(1.0, 1.0, "a"), Cue(1.0, 2.0, "b")], min_duration=0.5)
     assert all(c.end > c.start for c in cues)
@@ -242,4 +253,4 @@ def test_fixed_word_lets_subtitle_end_and_next_one_start():
     ]))
     speech = [(0.0, 2.6), (12.4, 14.0)]
     cues = build_cues(Transcript("ko", [seg], speech=speech))
-    assert [(c.start, c.end, c.text) for c in cues] == [(0.9, 2.6, "어 이건 없네요"), (12.8, 13.5, "헉")]
+    assert [(c.start, c.end, c.text) for c in cues] == [(0.9, 2.6, "어 이건 없네요"), (12.8, 13.8, "헉")]  # 헉: 최소 1초

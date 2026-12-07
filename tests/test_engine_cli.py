@@ -94,7 +94,20 @@ def test_progress_printer_not_a_screen_prints_every_10_percent():
     assert len(lines) == 11  # 0, 10, … 100
 
 
-def test_timing_text_explains_sentence_level():
+def test_timing_text_explains_precision():
     assert cli.timing_text({"aligned": True}) == "단어 단위"
     assert "정렬 모델이 없음" in cli.timing_text({"aligned": False, "align_error": "no_align_model:xx"})
+    assert "덜 정밀함" in cli.timing_text({"aligned": False, "align_error": "no_align_model:xx"})
     assert "인터넷" in cli.timing_text({"aligned": False, "align_error": "load_failed:OSError"})
+
+
+def test_every_worker_stage_has_korean_text():
+    """작업 프로세스가 알리는 단계마다 화면에 보일 한국어 설명이 있다"""
+    import re
+
+    from clipcaption.engine.transcribe import WORKERS_DIR
+
+    source = (WORKERS_DIR / "whisperx_worker.py").read_text(encoding="utf-8")
+    stages = set(re.findall(r'emit\("stage", stage="(\w+)"\)', source))
+    assert stages >= {"load_model", "download_model", "detect_speech", "transcribe", "load_align_model", "align"}
+    assert stages <= set(cli.STAGE_TEXT)

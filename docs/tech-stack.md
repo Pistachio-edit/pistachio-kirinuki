@@ -47,7 +47,8 @@ SPEC.md 2장의 "권장 기술 스택"을 그대로 확정했다. 아래 "단계
 | 모델 위치 | 저장 폴더 안 `models/huggingface/`, `models/torch/`, `models/nltk/`. 이미 받아 둔 모델은 인터넷에 묻지 않고 바로 씀 |
 | 앱 ↔ AI 연결 | 앱이 ffmpeg 로 16kHz 모노 WAV 를 뽑고 → 엔진 환경의 파이썬으로 `engine/workers/<엔진>_worker.py` 를 실행. 요청은 JSON 파일, 진행 상황은 표준 출력 한 줄에 JSON 하나, 결과는 JSON 파일. 작업 프로세스는 앱 코드를 불러오지 않는다 |
 | WhisperX | **whisperx 3.8.6**, Python 3.12, torch 2.8.0, faster-whisper 1.2.1, pyannote-audio 4.2.0. Mac·Windows 모두 CPU (`int8`). Windows NVIDIA 가속(CUDA용 torch)은 4단계 |
-| WhisperX 모델 | 음성 인식: 6종 (SPEC.md 3장). 단어 정렬: WhisperX 기본값 (한국어 `kresnik/wav2vec2-large-xlsr-korean`). 정렬 모델이 없는 언어는 문장 단위 시간으로 자막을 만든다. 음성 구간 감지(VAD) 모델은 WhisperX 안에 들어 있어 따로 받지 않음 |
+| WhisperX 모델 | 음성 인식: 6종 (SPEC.md 3장). 단어 정렬: WhisperX 기본값 (한국어 `kresnik/wav2vec2-large-xlsr-korean`). 정렬 모델이 없는 언어는 Whisper 자체 단어 시간으로 자막을 만든다. 음성 구간 감지(VAD) 모델은 WhisperX 안에 들어 있어 따로 받지 않음 |
+| WhisperX 처리 순서 | ① WhisperX 음성 구간 감지(pyannote)로 30초 이하 묶음 → ② faster-whisper `BatchedInferencePipeline` 으로 묶음들을 한꺼번에 인식, **시간 표시 켬**(`without_timestamps=False`, `word_timestamps=True`) → ③ 문장마다 그 시간 안에서만 `whisperx.align`(wav2vec2). WhisperX 기본(시간 표시 끔 + 30초 묶음 전체 정렬)은 게임 소리가 많은 영상에서 자막이 수 초~13초 어긋나서 바꿈 (SPEC.md 3장 "2단계 확인") |
 | 처음 받는 용량 (WhisperX) | 환경 약 1GB + large-v3-turbo 1.5GB + 한국어 정렬 모델 1.2GB |
 
 - **외부 전송 차단 (규칙 7)**: pyannote-audio 4.x 는 기본값으로 사용 통계를 `otel.pyannote.ai` 로 보낸다. 작업 프로세스가 AI 라이브러리를 불러오기 전에 `PYANNOTE_METRICS_ENABLED=false`, `HF_HUB_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1` 로 끈다 (자동 테스트로 확인). 버전을 올릴 때마다 새 라이브러리에 통계 전송이 생겼는지 확인한다.

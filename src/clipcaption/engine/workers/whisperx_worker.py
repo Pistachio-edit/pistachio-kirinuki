@@ -1,7 +1,17 @@
 """WhisperX 작업 프로세스 — WhisperX 전용 가상환경의 파이썬으로 실행된다.
 
 이 파일은 앱 코드(clipcaption)를 불러오지 않는다. 그 환경에는 앱 코드가 없기 때문이다.
-표준 라이브러리 + whisperx(와 그 부속)만 쓴다.
+표준 라이브러리 + whisperx(와 그 부속: faster-whisper 등)만 쓴다.
+
+흐름:
+  1. 말소리 구간 찾기 — WhisperX 의 음성 구간 감지(pyannote)로 말소리를 찾아 30초 이하 묶음으로 합친다.
+  2. 음성 인식 — 묶음들을 한꺼번에(batch) Whisper 로 받아 적는다. 이때 Whisper 가 문장마다 시간을 직접
+     표시하게 한다(시간 표시 켬) + 단어마다 Whisper 자체 시간.
+     ※ WhisperX 기본 방식은 시간 표시를 끄고 30초 묶음 전체를 한 덩어리로 받아 적은 뒤, 정렬 모델이 그 30초 안
+       어디에 글자가 있는지 찾게 한다. 게임 소리·배경음악이 많으면 엉뚱한 곳에 붙는다 (2단계 테스트 영상에서
+       자막 119개 중 41개가 실제 말과 맞지 않음 — 수 초~13초 어긋남). 그래서 문장 시간은 Whisper 에게 받는다.
+  3. 단어 정렬 — 문장(보통 1~8초) 안에서만 WhisperX 정렬 모델(wav2vec2)로 단어 시간을 정밀하게 맞춘다.
+     정렬 모델이 없는 언어거나 받지 못했으면 2의 Whisper 단어 시간을 그대로 쓴다.
 
 실행 (앱이 대신 실행한다 — engine/transcribe.py):
     <whisperx 환경 python> -I -X utf8 -u whisperx_worker.py <요청.json>
@@ -16,7 +26,7 @@
     batch_size  null 이면 자동, threads: null 이면 자동
 
 표준 출력: 한 줄에 JSON 하나 (앱이 읽는 진행 상황)
-    {"event": "stage", "stage": "load_model" | "download_model" | "transcribe" | "load_align_model" | "align"}
+    {"event": "stage", "stage": "load_model" | "download_model" | "detect_speech" | "transcribe" | "load_align_model" | "align"}
     {"event": "progress", "stage": "transcribe" | "align", "percent": 12.5}
     {"event": "info", "language": "ko", "device": "cpu", "aligned": true, ...}
     {"event": "done"}
@@ -128,29 +138,58 @@ def has_align_model(language: str | None) -> bool:
     return bool(language) and (language in DEFAULT_ALIGN_MODELS_TORCH or language in DEFAULT_ALIGN_MODELS_HF)
 
 
-def capture_speech_turns(model) -> list:
-    """음성 구간 감지(VAD)가 찾은 '말소리가 있는 구간' 목록을 받아 둔다.
+def find_speech_chunks(model, audio, chunk_size: int = 30) -> list:
+    """말소리 구간을 찾아 chunk_size 초 이하 묶음으로 합친다 (WhisperX transcribe 의 첫 단계와 같은 방법).
+    반환: [{"start", "end", "segments": [(말소리 시작, 끝), …]}, …]"""
+    vad = model.vad_model
+    preprocess = getattr(vad, "preprocess_audio", None)
+    merge = getattr(vad, "merge_chunks", None)
+    if preprocess is None or merge is None:  # pyannote 모델을 직접 넣은 경우 (WhisperX 도 이렇게 처리한다)
+        from whisperx.vads import Pyannote
 
-    WhisperX 는 이 구간들을 30초 묶음으로 합친 뒤 버리는데, 자막 시간 정리(engine/cues.py)에 쓸모가 있어
-    합치는 함수(merge_chunks)를 감싸서 합치기 전 구간을 모은다. WhisperX 구조가 바뀌어 못 모으면 빈 목록.
-    """
-    turns: list = []
-    vad = getattr(model, "vad_model", None)
-    original = getattr(vad, "merge_chunks", None)
-    if original is None:
-        return turns
+        preprocess, merge = Pyannote.preprocess_audio, Pyannote.merge_chunks
+    found = vad({"waveform": preprocess(audio), "sample_rate": SAMPLE_RATE})
+    params = getattr(model, "_vad_params", None) or {}
+    return merge(found, chunk_size, onset=params.get("vad_onset", 0.5), offset=params.get("vad_offset", 0.363))
 
-    def merge_and_capture(*args, **kwargs):
-        merged = original(*args, **kwargs)
-        try:
-            for chunk in merged or []:
-                turns.extend(tuple(turn) for turn in chunk.get("segments", []))
-        except Exception:  # 모으기에 실패해도 인식은 계속한다
-            traceback.print_exc(file=sys.stderr)
-        return merged
 
-    vad.merge_chunks = merge_and_capture
-    return turns
+def speech_turns(chunks: list) -> list:
+    """묶음들 안의 '말소리가 있는 구간' 목록 (자막 시간 정리 — engine/cues.py — 에 쓴다)"""
+    return [tuple(turn) for chunk in chunks for turn in chunk.get("segments", [])]
+
+
+def transcribe_chunks(model, audio, chunks: list, language, batch_size: int, on_progress=None):
+    """묶음들을 Whisper 로 한꺼번에(batch) 받아 적는다. 문장 시간 표시와 단어 시간(Whisper 자체)을 켠다.
+    한 번에 batch_size 묶음씩 넘긴다 (긴 영상에서 메모리를 너무 쓰지 않고, 진행률도 자주 알리도록).
+    언어를 정하지 않았으면 첫 번째에서 감지한 언어를 계속 쓴다.
+    반환: (구간 목록 [{start, end, text, words}], 언어)"""
+    from faster_whisper import BatchedInferencePipeline
+
+    clips = [{"start": float(c["start"]), "end": float(c["end"])} for c in chunks if c["end"] > c["start"]]
+    if not clips:
+        return [], language
+    pipeline = BatchedInferencePipeline(model.model)
+    total = sum(c["end"] - c["start"] for c in clips)
+    done = 0.0
+    segments = []
+    group = max(1, batch_size)
+    for k in range(0, len(clips), group):
+        part = clips[k:k + group]
+        found, info = pipeline.transcribe(
+            audio, language=language, batch_size=batch_size, beam_size=5,
+            without_timestamps=False, word_timestamps=True, clip_timestamps=part,
+        )
+        for seg in found:
+            words = [
+                {"word": w.word, "start": w.start, "end": w.end, "score": w.probability}
+                for w in (seg.words or [])
+            ]
+            segments.append({"start": seg.start, "end": seg.end, "text": seg.text, "words": words})
+        language = language or getattr(info, "language", None)
+        done += sum(c["end"] - c["start"] for c in part)
+        if on_progress is not None and total > 0:
+            on_progress(min(100.0, done / total * 100))
+    return segments, language
 
 
 def clean_turns(turns: list) -> list:
@@ -197,20 +236,19 @@ def run(request: dict) -> None:
         )
     )
 
-    speech_turns = capture_speech_turns(model)
+    emit("stage", stage="detect_speech")
+    chunks = find_speech_chunks(model, audio)
     emit("stage", stage="transcribe")
-    result = model.transcribe(
-        audio, batch_size=batch_size, language=language,
-        progress_callback=lambda p: emit("progress", stage="transcribe", percent=round(float(p), 1)),
+    segments, detected = transcribe_chunks(
+        model, audio, chunks, language, batch_size,
+        on_progress=lambda p: emit("progress", stage="transcribe", percent=round(float(p), 1)),
     )
-    detected = result.get("language") or language
-    segments = result.get("segments", [])
     del model
 
     aligned = False
     align_error = None
     if segments and not has_align_model(detected):
-        align_error = f"no_align_model:{detected}"  # 이 언어용 단어 정렬 모델이 없음 → 문장 단위 시간
+        align_error = f"no_align_model:{detected}"  # 이 언어용 단어 정렬 모델이 없음 → Whisper 단어 시간
     elif segments:
         emit("stage", stage="load_align_model")
         try:
@@ -218,13 +256,15 @@ def run(request: dict) -> None:
                 lambda cached: whisperx.load_align_model(language_code=detected, device=device, model_cache_only=cached)
             )
         except Exception as error:
-            # 정렬 모델을 받지 못함(인터넷 끊김 등) → 인식 결과는 살리고 문장 단위 시간으로 계속한다
+            # 정렬 모델을 받지 못함(인터넷 끊김 등) → 인식 결과는 살리고 Whisper 단어 시간으로 계속한다
             traceback.print_exc(file=sys.stderr)
             align_error = f"load_failed:{type(error).__name__}"
         else:
             emit("stage", stage="align")
+            # 문장마다 그 문장 시간 안에서만 맞춘다 (Whisper 단어 시간은 정렬 모델이 다시 매김)
+            to_align = [{"start": s["start"], "end": s["end"], "text": s["text"]} for s in segments if s["text"].strip()]
             aligned_result = whisperx.align(
-                segments, align_model, metadata, audio, device, return_char_alignments=False,
+                to_align, align_model, metadata, audio, device, return_char_alignments=False,
                 progress_callback=lambda p: emit("progress", stage="align", percent=round(float(p), 1)),
             )
             segments = aligned_result.get("segments", [])
@@ -241,7 +281,7 @@ def run(request: dict) -> None:
         "align_error": align_error,
         "versions": {name: version(name) for name in ("whisperx", "torch", "faster-whisper")},
         "segments": clean_segments(segments),
-        "speech": clean_turns(speech_turns),
+        "speech": clean_turns(speech_turns(chunks)),
     }
     emit("info", language=detected, device=device, aligned=aligned, align_error=align_error, compute_type=compute_type)
     out_path = Path(request["output"])

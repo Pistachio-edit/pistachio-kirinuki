@@ -29,6 +29,7 @@ STAGE_TEXT = {
     "extract_audio": "소리 뽑는 중",
     "load_model": "AI 모델 불러오는 중",
     "download_model": "모델 내려받는 중 (처음 한 번만 — 1GB 이상이라 몇 분 걸릴 수 있습니다)",
+    "detect_speech": "말소리 구간 찾는 중",
     "transcribe": "음성 인식 중",
     "load_align_model": "단어 정렬 모델 불러오는 중",
     "align": "단어마다 시간 맞추는 중",
@@ -58,8 +59,8 @@ def timing_text(info: dict) -> str:
     if info.get("aligned"):
         return "단어 단위"
     if str(info.get("align_error") or "").startswith("load_failed"):
-        return "문장 단위 (단어 정렬 모델을 받지 못함 — 인터넷 연결을 확인하세요)"
-    return "문장 단위 (이 언어는 단어 정렬 모델이 없음)"
+        return "단어 단위, 덜 정밀함 (단어 정렬 모델을 받지 못함 — 인터넷 연결을 확인하세요)"
+    return "단어 단위, 덜 정밀함 (이 언어는 단어 정렬 모델이 없음)"
 
 
 class ProgressPrinter:
