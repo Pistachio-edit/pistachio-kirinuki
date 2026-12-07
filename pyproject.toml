@@ -1,0 +1,21 @@
+[project]
+name = "clipcaption"
+version = "0.0.1"
+description = "Video downloader and AI subtitle generator (desktop app). Display name: see app-identity.toml"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

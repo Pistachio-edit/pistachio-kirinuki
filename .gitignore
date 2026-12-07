@@ -1,0 +1,57 @@
+# ── 테스트 영상: 저작권·개인 영상 보호. 절대 올리지 않는다 (SPEC.md 9장) ──
+/test-media/
+
+# ── 비밀 정보: 토큰·쿠키·개인 설정 ──
+.env
+.env.*
+*.env
+cookies.txt
+*cookies*.txt
+*.pem
+*.key
+secrets/
+.claude/settings.local.json
+
+# ── 파이썬 ──
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+
+# ── 빌드 결과물 ──
+/build/
+/dist/
+*.ccx
+*.dmg
+*.pkg
+*.exe
+*.msi
+
+# ── AI 모델·엔진 환경·다운로드 결과 (개발 중 실수로 저장소 안에 생겨도 올라가지 않게) ──
+/models/
+/engine-envs/
+/downloads/
+*.safetensors
+*.bin
+*.onnx
+*.pt
+*.gguf
+
+# ── 실행 기록·임시 파일 ──
+*.log
+/logs/
+/tmp/
+*.tmp
+*.part
+
+# ── OS·편집기 ──
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+node_modules/

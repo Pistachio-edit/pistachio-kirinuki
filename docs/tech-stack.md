@@ -1,0 +1,69 @@
+# 기술 스택 (0단계 확정, 2026-12-07)
+
+SPEC.md 2장의 "권장 기술 스택"을 그대로 확정했다. 아래 "단계에서 확정"이라고 적힌 것만 해당 단계에서 정한다.
+
+## 한눈에 보기
+
+| 부분 | 쓰는 것 | 이유 |
+|---|---|---|
+| 앱 코드 언어 | **Python 3.12** | 화면·엔진·다운로더를 한 언어로 통일. AI 라이브러리가 모두 파이썬 |
+| 파이썬·패키지 관리 | **uv** | 파이썬 버전과 가상환경을 빠르게 만들고 지움. 앱에도 넣어서 사용자 컴퓨터에 AI 엔진 환경을 만들 때 씀 |
+| 화면 (GUI) | **PySide6** (Qt 6) | Windows·Mac 같은 코드. 라이트·다크 모드, 트레이 지원 |
+| 로그인 창 | **QtWebEngine** (PySide6 포함) | 사이트의 실제 로그인 페이지를 앱 안에서 띄움 |
+| STT 엔진 로컬 서버 | **FastAPI + Uvicorn** | GUI와 Premiere 플러그인이 같은 API(HTTP/WebSocket)를 씀 |
+| 비밀 정보 저장 | **keyring** | Mac 키체인 / Windows 자격 증명 관리자 |
+| 오디오 처리 | **ffmpeg** (외부 프로그램) | 다운로더와 자막 생성이 함께 씀. 설치 버튼으로 받음 |
+| 다운로드 도구 | **yt-dlp**, **streamlink** | 전용 가상환경에 설치 → 공식 최신 버전으로 바로 업데이트 가능. YouTube용 JS 실행 도구(Deno 등)는 10-1단계에서 확인 |
+| Premiere 플러그인 | **JavaScript (UXP)**, manifest v5, Premiere Pro 25.6+ | 별도 빌드 도구 없이 순수 JS. `manifest.json`은 `app-identity.toml`에서 만들어 넣음 |
+| 자동 테스트 | **pytest** (+ 화면 테스트는 9단계에서 pytest-qt) | |
+| 자동 테스트(Windows) | **GitHub Actions** Windows·Mac 가상 컴퓨터 | 2단계부터 |
+| 실행 파일 만들기 | **PyInstaller** (폴더 방식) | 12단계에서 확정 |
+| 설치 프로그램 | Windows: **Inno Setup** (기능 선택 지원) / Mac: 12단계에서 확정 (.pkg 선택 설치 또는 앱 첫 실행 시 기능 선택) | 12단계에서 확정 |
+
+## 프로그램이 돌아가는 모습
+
+```
+앱 (하나의 실행 파일, PySide6)
+ ├─ 화면: 다운로더 탭 / 자막 생성 탭 (설치된 기능만)
+ ├─ STT 엔진 서버 (FastAPI) ← 따로 실행되는 부속 프로그램, 127.0.0.1에서만 접속
+ │    │                       ← Premiere 플러그인도 여기로 요청
+ │    └─ AI 작업 프로세스: 엔진별 가상환경에서 실행
+ │         ├─ Whisper 환경   (Mac: mlx-whisper / Win: faster-whisper·whisper.cpp)
+ │         ├─ WhisperX 환경
+ │         └─ Qwen3-ASR 환경
+ └─ 다운로드 도구 환경 (yt-dlp, streamlink)
+```
+
+- 앱 자체 환경에는 torch 같은 무거운 AI 라이브러리를 넣지 않는다. AI 엔진 환경은 사용자가 설치 버튼을 누를 때 앱에 들어 있는 uv가 만든다.
+- 각 AI 엔진 환경의 파이썬 버전은 그 엔진이 잘 도는 버전으로 2·4단계에서 정한다 (uv가 알아서 받음).
+- 엔진 서버를 어떻게 띄우고 끄는지(같은 실행 파일을 엔진 모드로 실행 등)는 8단계에서 확정.
+
+## 라이선스: MIT
+
+이 프로그램 코드는 **MIT 라이선스**로 공개한다. 쓰는 오픈소스가 모두 MIT와 함께 쓸 수 있는 라이선스다.
+
+| 오픈소스 | 라이선스 | MIT와 같이 쓸 때 주의 |
+|---|---|---|
+| Python | PSF | 없음 |
+| PySide6 / Qt / QtWebEngine | LGPLv3 | Qt 파일을 앱에 묶을 때 **따로 교체 가능한 파일로 둔다** (PyInstaller 폴더 방식이면 자동으로 충족). 오픈소스 고지에 포함 |
+| FastAPI / Uvicorn | MIT / BSD-3 | 없음 |
+| keyring | MIT | 없음 |
+| uv | MIT 또는 Apache-2.0 | 없음 |
+| PyInstaller | GPLv2 + 예외 조항 | 만든 실행 파일은 어떤 라이선스로든 배포 가능 |
+| yt-dlp / streamlink | Unlicense / BSD-2 | 없음 |
+| ffmpeg | LGPL 또는 GPL (빌드에 따라) | 우리 코드에 넣지 않고 **설치 버튼으로 따로 받는 별도 프로그램**으로만 실행 → 우리 코드 라이선스에 영향 없음 |
+| openai-whisper, faster-whisper, whisper.cpp, mlx-whisper | MIT | 없음 |
+| WhisperX | BSD-2 | 없음 |
+| PyTorch | BSD-3 | 없음 |
+| pyannote (화자분리) | 코드 MIT, 모델은 Hugging Face에서 사용 조건 동의 필요 | 모델은 사용자가 직접 동의하고 받음 (SPEC.md 4.1) |
+| Qwen3-ASR / Qwen3-ForcedAligner | Apache-2.0 | 없음 |
+| Inno Setup | Inno Setup License (무료) | 없음 |
+
+- 언어별 정렬 모델(WhisperX가 쓰는 wav2vec2 등)은 모델마다 라이선스가 다르다 → 4·8단계에서 manifest에 모델을 넣을 때 확인한다.
+- 12단계에서 앱 "정보 → 오픈소스 라이선스 고지" 목록을 만들 때, 실제로 넣은 버전 기준으로 위 표를 다시 확인한다.
+
+## 이름과 내부 ID
+
+- 사용자에게 보이는 이름과 고정 내부 ID는 모두 [`app-identity.toml`](../app-identity.toml)에 있다 (각 값 옆에 설명).
+- 내부 코드명은 **`clipcaption`** — 이름(Pistachio kirinuki)이 나중에 바뀌어도 그대로 둔다.
+- 엔진 포트 후보도 같은 파일에 고정해 두었다 (1단계 연결 시험부터 이 값을 쓴다).
