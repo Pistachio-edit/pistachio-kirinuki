@@ -65,7 +65,7 @@ test-media/         사용자 테스트 영상 — git에 올리지 않음
 - 자동 테스트 전체: `uv run pytest`
 - 플러그인 빌드: `uv run python scripts/build_premiere_plugin.py` (UXP Developer Tools에서 `build/premiere-plugin/manifest.json`을 Load & Watch)
 - 1단계 테스트 서버: `uv run python scripts/uxp_test_server.py` (진짜 엔진은 8단계)
-- 자막 엔진 (명령줄, 2단계): `uv run clipcaption-engine status` / `install whisperx` / `transcribe <영상> [--model … --language ko --start 1:30 --end 2:00 -o 저장.srt --json 결과.json]`
+- 자막 엔진 (명령줄, 2단계): `uv run clipcaption-engine status` / `install whisperx` / `transcribe <영상> [--language ko --start 1:30 --end 2:00 -o 저장.srt --json 결과.json]`
   - 엔진 환경·모델·캐시는 저장 폴더(Mac `~/Library/Application Support/clipcaption`)에 생긴다. 테스트 때 위치를 바꾸려면 환경 변수 `CLIPCAPTION_DATA_DIR`.
   - 진짜 WhisperX 자동 시험(`tests/test_engine_whisperx_real.py`)은 엔진 환경과 모델이 이미 받아져 있을 때만 돈다 (GitHub 자동 테스트에서는 건너뜀).
 - uv 위치: `~/.local/bin/uv` (Python 3.12는 uv가 받아서 관리. 시스템 Python 3.14는 쓰지 않는다)
@@ -81,7 +81,7 @@ test-media/         사용자 테스트 영상 — git에 올리지 않음
 6. **`test-media/`는 절대 커밋하지 않는다** (`.gitignore`에 등록됨).
 7. **외부 전송 없음.** 사용 기록·통계·오류를 밖으로 보내지 않는다. 인터넷은 SPEC.md 2장 용도에만.
 8. **테스트:** 기능마다 자동 테스트를 함께 만든다. 이전 단계 테스트까지 전부 통과해야 단계 완료. AI 정확도·속도 비교 같은 성능 테스트는 하지 않는다.
-9. **AI 엔진(Whisper / WhisperX / Qwen3-ASR)은 엔진마다 별도 가상환경.** 앱 자체 환경에 torch 같은 AI 라이브러리를 넣지 않는다.
+9. **자막 AI(Whisper+WhisperX / Qwen3-ASR)는 각각 별도 가상환경.** 모델은 정확도 우선으로 하나씩만(Whisper large-v3, Qwen3-ASR 1.7B), 실행 방식은 컴퓨터에 맞춰 자동 (SPEC.md 3장). 앱 자체 환경에 torch 같은 AI 라이브러리를 넣지 않는다.
    AI 라이브러리를 새로 넣거나 버전을 올리면 **스스로 통계를 보내는 기능이 있는지 확인하고 끈다** (예: pyannote — SPEC.md 11장).
 10. 엔진 소개 문구에 추천 표시나 "가장 정확" 같은 비교 표현을 쓰지 않는다 (SPEC.md 3장).
 

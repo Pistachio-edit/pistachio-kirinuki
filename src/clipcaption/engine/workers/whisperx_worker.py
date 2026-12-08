@@ -19,7 +19,7 @@
 요청 JSON:
     audio       16kHz 모노 16비트 WAV 경로 (앱이 ffmpeg 로 미리 뽑아 둔 것)
     output      결과 JSON 을 저장할 경로
-    model       tiny / base / small / medium / large-v3 / large-v3-turbo
+    model       large-v3 (SPEC.md 3장: 정확도 우선, 이것 하나)
     language    "ko" 같은 언어 코드, null 이면 자동 감지
     models_dir  모델을 받아 둘 폴더 (이 프로그램의 저장 폴더 안)
     device      "auto" / "cpu" / "cuda"
@@ -214,6 +214,12 @@ def pick_device(requested: str) -> str:
     return requested
 
 
+def pick_compute_type(device: str) -> str:
+    """계산 정밀도 — 정확도 우선 (SPEC.md 3장). 숫자를 줄여 빠르게 계산하는 int8 은 쓰지 않는다.
+    그래픽카드: float16 (Whisper 원본과 같은 정밀도), CPU: float32."""
+    return "float16" if device == "cuda" else "float32"
+
+
 def run(request: dict) -> None:
     models_dir = Path(request["models_dir"])
     prepare_environment(models_dir)
@@ -221,7 +227,7 @@ def run(request: dict) -> None:
     import whisperx  # 위 설정을 한 다음에 불러와야 한다
 
     device = pick_device(request.get("device") or "auto")
-    compute_type = "float16" if device == "cuda" else "int8"
+    compute_type = pick_compute_type(device)
     batch_size = request.get("batch_size") or (16 if device == "cuda" else 8)
     threads = request.get("threads") or max(1, os.cpu_count() or 4)
     language = request.get("language") or None

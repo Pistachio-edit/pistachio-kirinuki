@@ -76,9 +76,16 @@ def test_rejects_when_engine_not_installed(data_dir, tmp_path):
 
 
 def test_model_list_matches_spec():
-    """SPEC.md 3장의 모델 크기"""
-    assert tr.MODELS["whisperx"] == ["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"]
-    assert tr.DEFAULT_MODEL in tr.MODELS["whisperx"]
+    """SPEC.md 3장: 정확도 우선, 가장 큰 모델 하나만"""
+    assert tr.MODELS["whisperx"] == ["large-v3"]
+    assert tr.DEFAULT_MODEL == "large-v3"
+
+
+def test_worker_uses_full_precision():
+    """정확도 우선: int8 로 줄여 계산하지 않는다"""
+    worker = load_worker("whisperx")
+    assert worker.pick_compute_type("cpu") == "float32"
+    assert worker.pick_compute_type("cuda") == "float16"
 
 
 def test_real_worker_command_is_isolated(data_dir):

@@ -24,11 +24,11 @@ from clipcaption.engine.transcript import Transcript
 
 WORKERS_DIR = Path(__file__).resolve().parent / "workers"
 
-# 엔진별로 고를 수 있는 모델 크기 (SPEC.md 3장)
+# 자막 AI별 모델 (SPEC.md 3장: 정확도 우선, 가장 큰 모델 하나만 — 모델 크기 선택 없음)
 MODELS = {
-    "whisperx": ["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"],
+    "whisperx": ["large-v3"],
 }
-DEFAULT_MODEL = "large-v3-turbo"
+DEFAULT_MODEL = "large-v3"
 
 EventCallback = Callable[[dict], None]
 

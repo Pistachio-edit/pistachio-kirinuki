@@ -3,7 +3,7 @@
     uv run clipcaption-engine status                     # 준비 상태 확인
     uv run clipcaption-engine install whisperx           # WhisperX 전용 환경 만들기
     uv run clipcaption-engine transcribe 영상.mp4        # 같은 폴더에 영상.srt 저장
-        [-o 저장할.srt] [--model large-v3-turbo] [--language ko]
+        [-o 저장할.srt] [--model large-v3] [--language ko]
         [--start 1:30 --end 2:00] [--json 인식결과.json]
 """
 

@@ -28,8 +28,7 @@ SPEC.md 2장의 "권장 기술 스택"을 그대로 확정했다. 아래 "단계
  ├─ STT 엔진 서버 (FastAPI) ← 따로 실행되는 부속 프로그램, 127.0.0.1에서만 접속
  │    │                       ← Premiere 플러그인도 여기로 요청
  │    └─ AI 작업 프로세스: 엔진별 가상환경에서 실행
- │         ├─ Whisper 환경   (Mac: mlx-whisper / Win: faster-whisper·whisper.cpp)
- │         ├─ WhisperX 환경
+ │         ├─ Whisper 환경 (= whisperx: 말소리 찾기·받아 적기·단어 정렬·화자 구분)
  │         └─ Qwen3-ASR 환경
  └─ 다운로드 도구 환경 (yt-dlp, streamlink)
 ```
