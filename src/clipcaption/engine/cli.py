@@ -8,6 +8,14 @@
         [--start 1:30 --end 2:00] [--json 인식결과.json] [자막 옵션…]
     uv run clipcaption-engine rebuild 인식결과.json      # AI 를 다시 돌리지 않고 자막 옵션만 바꿔 다시 만들기
         [-o 저장할.srt] [자막 옵션…]
+    uv run clipcaption-engine presets                    # 프리셋 목록 (3-2단계)
+    uv run clipcaption-engine preset show 게임 방송      # 프리셋이 기본값에서 바꾼 옵션
+    uv run clipcaption-engine preset save 내 설정 [--from 게임 방송] [자막 옵션…] [고급 옵션…]
+    uv run clipcaption-engine preset delete 내 설정
+    uv run clipcaption-engine lists                      # 추임새·비속어·찾아 바꾸기 목록 보기
+    uv run clipcaption-engine lists replace --add 유튭 유튜브   (--remove, --move, --import, --export, --reset)
+    uv run clipcaption-engine lists fillers ko --add 그러니까   (profanity, profanity-exceptions 도 같은 방법)
+transcribe·rebuild 에 --preset 이름 을 주면 그 프리셋에서 시작하고, 함께 준 옵션이 그 위에 덮어쓴다.
 transcribe·rebuild 에 --premiere 를 붙이면 Premiere용 (영상이 키프레임으로 시작하지 않아 Premiere가 앞부분을
 잘라 내는 파일이면 자막도 그만큼 당김, SPEC.md 4.3).
 자막 옵션은 --help 로 볼 수 있다 (SPEC.md 4.1, 기본값은 engine/options.py).
@@ -20,14 +28,20 @@ import json
 import re
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from clipcaption.common import paths
-from clipcaption.engine import audio, envs, languages
+from clipcaption.common.storage import SettingsError
+from clipcaption.engine import audio, envs, languages, presets, textlists
 from clipcaption.engine.cues import build_cues
 from clipcaption.engine.export import default_output_path
 from clipcaption.engine.export.srt import write_srt
-from clipcaption.engine.options import FRAME_RATES, PUNCTUATION_OPTIONS, CueOptions, OptionError
+from clipcaption.engine.options import (
+    FRAME_RATES, NUMBER_STYLES, OPTION_LABELS, PROFANITY_MODES, PUNCTUATION_OPTIONS, SOUND_TAG_MODES,
+    SPEECH_SENSITIVITY_VAD, CueOptions, OptionError, RecognitionOptions, changed_fields,
+    describe_value,
+)
 from clipcaption.engine.transcribe import TranscribeError, TranscribeRequest, transcribe
 from clipcaption.engine.transcript import Transcript
 from clipcaption.identity import get_identity
@@ -151,16 +165,22 @@ def cmd_transcribe(args) -> int:
     if not media.is_file():
         print(f"파일을 찾을 수 없습니다: {media}", file=sys.stderr)
         return 1
-    options = cue_options_from_args(args)  # 오래 걸리는 인식 전에 옵션부터 확인한다
+    # 오래 걸리는 인식 전에 옵션·프리셋·목록부터 확인한다
+    preset = presets.get_preset(" ".join(args.preset)) if args.preset else None
+    options = cue_options_from_args(args, preset.cues if preset else None)
+    recognition = recognition_from_args(args, preset.recognition if preset else None)
+    lists = textlists.load_text_lists()
     request = TranscribeRequest(
         media=media, language=args.language, start=args.start, end=args.end, device=args.device,
+        recognition=recognition,
     )
     printer = ProgressPrinter()
     transcript = transcribe(request, on_event=printer)
+    cleanup_notes(transcript, options)
 
     if args.json:
         Path(args.json).write_text(json.dumps(transcript.to_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
-    cues = build_cues(transcript, options, cut_front=premiere_cut(transcript, args.premiere))
+    cues = build_cues(transcript, options, cut_front=premiere_cut(transcript, args.premiere), lists=lists)
     output = Path(args.output).expanduser() if args.output else default_output_path(media, ".srt")
     write_srt(cues, output)
     print(f"[{printer._elapsed()}] 완료: 자막 {len(cues)}개 → {output}", file=sys.stderr)
@@ -172,17 +192,31 @@ def cmd_rebuild(args) -> int:
     if not source.is_file():
         print(f"파일을 찾을 수 없습니다: {source}", file=sys.stderr)
         return 1
-    options = cue_options_from_args(args)
+    preset = presets.get_preset(" ".join(args.preset)) if args.preset else None
+    options = cue_options_from_args(args, preset.cues if preset else None)
+    lists = textlists.load_text_lists()
     try:
         transcript = Transcript.from_dict(json.loads(source.read_text(encoding="utf-8")))
     except (ValueError, TypeError, AttributeError) as error:
         print(f"인식 결과 파일을 읽지 못했습니다: {error}", file=sys.stderr)
         return 1
-    cues = build_cues(transcript, options, cut_front=premiere_cut(transcript, args.premiere))
+    if preset is not None and preset.recognition != RecognitionOptions():
+        print("참고: 이 프리셋의 고급 옵션(음성 감지 민감도·인식 힌트)은 받아 적을 때 쓰는 것이라 "
+              "rebuild 에는 쓰이지 않습니다.", file=sys.stderr)
+    cleanup_notes(transcript, options)
+    cues = build_cues(transcript, options, cut_front=premiere_cut(transcript, args.premiere), lists=lists)
     output = Path(args.output).expanduser() if args.output else default_output_path(source, ".srt")
     write_srt(cues, output)
     print(f"완료: 자막 {len(cues)}개 → {output}", file=sys.stderr)
     return 0
+
+
+def cleanup_notes(transcript: Transcript, options: CueOptions) -> None:
+    """고른 텍스트 정리가 이 자막의 언어에는 쓰이지 않으면 알려 준다 (SPEC.md 4.1 '3-2단계에서 정한 기본값과 동작')"""
+    if options.numbers != "keep" and transcript.language != "ko":
+        print("참고: 숫자 표기는 한국어 자막에만 적용됩니다.", file=sys.stderr)
+    if options.remove_repeats and transcript.joins_without_spaces:
+        print("참고: 반복어 제거는 띄어쓰기가 없는 언어(일본어·중국어 등)에는 적용되지 않습니다.", file=sys.stderr)
 
 
 def premiere_cut(transcript: Transcript, premiere: bool) -> float:
@@ -203,59 +237,212 @@ def premiere_cut(transcript: Transcript, premiere: bool) -> float:
     return offset
 
 
-# ── 자막 옵션 (transcribe·rebuild 공통) ──
+# ── 자막 옵션 (transcribe·rebuild·preset save 공통) ──
+#
+# 옵션의 기본값은 None(= 주지 않음): 프리셋(또는 options.py 기본값)에서 시작해 준 것만 덮어쓴다.
+# 켜기/끄기 옵션은 --chain / --no-chain 처럼 둘 다 있어서 프리셋에서 켠 것을 끌 수도 있다.
+
+_BOOL = argparse.BooleanOptionalAction
+
+
+OFF = "off"  # 명령줄에서 '끄기' 를 고른 것 (옵션 값 None 이 된다). 주지 않은 것(None)과 구별하려고 따로 둔다
+
+
+def _int_or_off(text: str) -> int | str:
+    """0 = 끄기 (줄당 글자 수는 언어별 기본값)"""
+    value = int(text)
+    return OFF if value == 0 else value
+
+
+def _float_or_off(text: str) -> float | str:
+    value = float(text)
+    return OFF if value == 0 else value
+
+
+# (명령줄 이름, 옵션 이름, add_argument 설정)
+_CUE_ARGUMENTS: list[tuple[str, str, dict]] = [
+    ("--fillers", "remove_fillers", dict(action=_BOOL, help="추임새 제거 (\"음\", \"어\" — 끝이 ? ! 인 \"어?\"는 남김)")),
+    ("--repeats", "remove_repeats", dict(action=_BOOL, help="반복어 제거: \"뭐 뭐 뭐\" → \"뭐\", \"그 그 그래서\" → \"그래서\"")),
+    ("--profanity", "profanity", dict(choices=PROFANITY_MODES, help="비속어 필터: off 끄기 / mask ***로 가리기 / remove 삭제")),
+    ("--replacements", "apply_replacements", dict(action=_BOOL, help="찾아 바꾸기 목록 적용 (기본: 켜짐, 목록은 lists 명령)")),
+    ("--numbers", "numbers", dict(choices=NUMBER_STYLES,
+                                  help="숫자 표기 (한국어): keep 그대로 / digits \"삼십 분\"→\"30분\" / hangul \"30분\"→\"삼십 분\"")),
+    ("--sound-tags", "sound_tags", dict(choices=SOUND_TAG_MODES, help="소리 태그 (웃음)·[음악]·♪: keep 유지 / remove 제거")),
+    ("--max-chars", "max_chars_per_line", dict(type=_int_or_off, metavar="N", help="줄당 최대 글자 수 (0 = 언어별 기본 — 한국어 16)")),
+    ("--max-lines", "max_lines", dict(type=int, metavar="N", help="자막 하나의 최대 줄 수 (기본 2)")),
+    ("--natural-breaks", "natural_breaks", dict(action=_BOOL, help="자연스러운 줄바꿈 (기본: 켜짐. 끄면 길이만 보고 나눔)")),
+    ("--balance", "balance_lines", dict(action=_BOOL, help="줄 길이 균형 (기본: 켜짐. 끄면 윗줄부터 채움)")),
+    ("--sentence-split", "sentence_split", dict(action=_BOOL, help="문장 단위 분리 (기본: 켜짐)")),
+    ("--shortform", "shortform_words", dict(type=_int_or_off, metavar="N",
+                                            help="숏폼 모드: 자막 하나에 N단어(1~3) 또는 띄어쓰기 뺀 N×4자 이하, 한 줄 (0 = 끄기)")),
+    ("--pause-split", "pause_split", dict(type=float, metavar="초", help="말이 이 초 이상 끊기면 새 자막 (기본 1.0)")),
+    ("--lead-in", "lead_in_ms", dict(type=int, metavar="ms", help="앞 여분: 말보다 먼저 나타남 (기본 0)")),
+    ("--lead-out", "lead_out_ms", dict(type=int, metavar="ms", help="뒤 여분: 말이 끝난 뒤 남음 (기본 0)")),
+    ("--chain", "chain", dict(action=_BOOL, help="이어 붙이기: 자막 끝을 다음 자막 시작까지 늘림 (기본: 꺼짐)")),
+    ("--chain-gap", "chain_max_gap", dict(type=float, metavar="초", help="이어 붙이기는 간격이 이 초 이하일 때만 (기본 0.5)")),
+    ("--fps", "fps", dict(choices=[*FRAME_RATES, OFF], help="프레임 맞춤 (기본: off)")),
+    ("--min-gap", "min_gap_frames", dict(type=int, metavar="프레임", help="자막 사이 최소 틈 (기본 0)")),
+    ("--max-cps", "max_cps", dict(type=_float_or_off, metavar="N", help="읽기 속도 제한: 초당 최대 글자 수 (0 = 끄기, 기본)")),
+    ("--min-duration", "min_duration", dict(type=float, metavar="초", help="최소 표시 시간 (기본 1.0)")),
+    ("--max-duration", "max_duration", dict(type=float, metavar="초", help="최대 표시 시간 (기본 7.0)")),
+]
+
+
+def _dest(flag: str) -> str:
+    return "opt_" + flag.lstrip("-").replace("-", "_").removeprefix("no_")
 
 
 def add_cue_option_arguments(parser: argparse.ArgumentParser) -> None:
-    d = CueOptions()
+    text = parser.add_argument_group("텍스트 정리 (SPEC.md 4.1)")
     group = parser.add_argument_group("자막 옵션 (SPEC.md 4.1)")
-    group.add_argument("--max-chars", type=int, default=None, help="줄당 최대 글자 수 (기본: 언어별 — 한국어 16)")
-    group.add_argument("--max-lines", type=int, default=d.max_lines, help=f"자막 하나의 최대 줄 수 (기본 {d.max_lines})")
-    group.add_argument("--remove-punctuation", type=parse_punctuation, default=frozenset(), metavar="부호",
-                       help='뺄 문장부호 (예: ".," → 마침표·쉼표 빼기, ".,?!" → 모두 빼기)')
-    group.add_argument("--no-natural-breaks", action="store_true", help="자연스러운 줄바꿈 끄기 (길이만 보고 나눔)")
-    group.add_argument("--no-balance", action="store_true", help="줄 길이 균형 끄기 (윗줄부터 채움)")
-    group.add_argument("--no-sentence-split", action="store_true", help="문장 단위 분리 끄기 (짧은 문장을 한 자막에 모음)")
-    group.add_argument("--shortform", type=int, default=None, metavar="N", help="숏폼 모드: 자막 하나에 N단어(1~3) 또는 띄어쓰기 뺀 N×4자 이하, 한 줄")
-    group.add_argument("--pause-split", type=float, default=d.pause_split, metavar="초",
-                       help=f"말이 이 초 이상 끊기면 새 자막 (기본 {d.pause_split})")
-    group.add_argument("--lead-in", type=int, default=d.lead_in_ms, metavar="ms", help="앞 여분: 말보다 먼저 나타남 (기본 0)")
-    group.add_argument("--lead-out", type=int, default=d.lead_out_ms, metavar="ms", help="뒤 여분: 말이 끝난 뒤 남음 (기본 0)")
-    group.add_argument("--chain", action="store_true", help="이어 붙이기: 자막 끝을 다음 자막 시작까지 늘림")
-    group.add_argument("--chain-gap", type=float, default=d.chain_max_gap, metavar="초",
-                       help=f"이어 붙이기는 간격이 이 초 이하일 때만 (기본 {d.chain_max_gap})")
-    group.add_argument("--fps", choices=list(FRAME_RATES), default=None, help="프레임 맞춤 (기본: 끔)")
-    group.add_argument("--min-gap", type=int, default=d.min_gap_frames, metavar="프레임", help="자막 사이 최소 틈 (기본 0)")
-    group.add_argument("--max-cps", type=float, default=None, metavar="N", help="읽기 속도 제한: 초당 최대 글자 수 (기본: 끔)")
-    group.add_argument("--min-duration", type=float, default=d.min_duration, metavar="초",
-                       help=f"최소 표시 시간 (기본 {d.min_duration})")
-    group.add_argument("--max-duration", type=float, default=d.max_duration, metavar="초",
-                       help=f"최대 표시 시간 (기본 {d.max_duration})")
-    parser.add_argument("--premiere", action="store_true",
-                        help="Premiere용: 영상이 키프레임으로 시작하지 않아 Premiere가 앞부분을 잘라 내면 자막도 그만큼 당김")
+    group.add_argument("--remove-punctuation", type=parse_punctuation, default=None, metavar="부호",
+                       help='뺄 문장부호 (예: ".," → 마침표·쉼표 빼기, ".,?!" → 모두 빼기, "" → 모두 넣기)')
+    for flag, name, settings in _CUE_ARGUMENTS:
+        target = text if name in ("remove_fillers", "remove_repeats", "profanity", "apply_replacements", "numbers",
+                                  "sound_tags") else group
+        target.add_argument(flag, dest=_dest(flag), default=None, **settings)
 
 
-def cue_options_from_args(args) -> CueOptions:
-    removed = args.remove_punctuation
-    return CueOptions(
-        **{name: mark not in removed for name, mark in PUNCTUATION_OPTIONS.items()},
-        max_chars_per_line=args.max_chars,
-        max_lines=args.max_lines,
-        natural_breaks=not args.no_natural_breaks,
-        balance_lines=not args.no_balance,
-        sentence_split=not args.no_sentence_split,
-        shortform_words=args.shortform,
-        pause_split=args.pause_split,
-        lead_in_ms=args.lead_in,
-        lead_out_ms=args.lead_out,
-        chain=args.chain,
-        chain_max_gap=args.chain_gap,
-        fps=args.fps,
-        min_gap_frames=args.min_gap,
-        max_cps=args.max_cps,
-        min_duration=args.min_duration,
-        max_duration=args.max_duration,
-    )
+def add_recognition_arguments(parser: argparse.ArgumentParser) -> None:
+    # 정확도/속도는 고르지 않는다: 늘 가장 정확한 설정으로 받아 적는다 (SPEC.md 4.1, 2026-12-09 사용자 결정)
+    group = parser.add_argument_group("고급 옵션 — 받아 적을 때 씀 (SPEC.md 4.1)")
+    group.add_argument("--sensitivity", choices=list(SPEECH_SENSITIVITY_VAD), default=None,
+                       help="음성 감지 민감도: low 게임 소리·잡음을 덜 잡음 / normal 보통(기본) / high 작은 목소리까지")
+    group.add_argument("--hint", default=None, metavar="문장",
+                       help="인식 힌트: 영상 주제·용어를 짧게 (예: \"마인크래프트 방송, 크리퍼, 엔더맨\"). \"\" = 없음")
+
+
+def add_preset_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--preset", default=None, nargs="+", metavar="이름",
+                        help="이 프리셋에서 시작 (예: --preset 게임 방송 — 목록은 presets 명령). 함께 준 옵션이 덮어씀")
+
+
+def cue_options_from_args(args, base: CueOptions | None = None) -> CueOptions:
+    """base(프리셋, 없으면 기본값) 위에 명령줄에서 준 옵션만 덮어쓴다"""
+    changes = {}
+    removed = getattr(args, "remove_punctuation", None)
+    if removed is not None:
+        changes.update({name: mark not in removed for name, mark in PUNCTUATION_OPTIONS.items()})
+    for flag, name, _settings in _CUE_ARGUMENTS:
+        value = getattr(args, _dest(flag), None)
+        if value is None:
+            continue
+        changes[name] = None if value == OFF else value
+    return replace(base or CueOptions(), **changes)
+
+
+def recognition_from_args(args, base: RecognitionOptions | None = None) -> RecognitionOptions:
+    changes = {}
+    for arg, name in (("sensitivity", "speech_sensitivity"), ("hint", "hint")):
+        value = getattr(args, arg, None)
+        if value is not None:
+            changes[name] = value
+    return replace(base or RecognitionOptions(), **changes)
+
+
+# ── 프리셋·목록 명령 ──
+
+
+def cmd_presets(_args) -> int:
+    print("프리셋 (transcribe·rebuild 에 --preset 이름)")
+    for preset in presets.list_presets():
+        kind = "기본" if preset.builtin else "내 프리셋"
+        print(f"  {preset.name}  ({kind})")
+        if preset.description:
+            print(f"      {preset.description}")
+    return 0
+
+
+def describe_preset(preset: presets.Preset) -> list[str]:
+    """프리셋이 기본값에서 바꾼 옵션 (한 줄에 하나)"""
+    lines = []
+    for options, base in ((preset.recognition, RecognitionOptions()), (preset.cues, CueOptions())):
+        for name in changed_fields(options, base):
+            lines.append(f"{OPTION_LABELS.get(name, name)}: {describe_value(name, getattr(options, name))}")
+    return lines
+
+
+def cmd_preset(args) -> int:
+    args.name = " ".join(args.name)
+    if args.action == "show":
+        preset = presets.get_preset(args.name)
+        print(f"{preset.name}" + (" (기본 프리셋)" if preset.builtin else ""))
+        if preset.description:
+            print(f"  {preset.description}")
+        print("  옵션 기본값에서 바꾼 것:" if describe_preset(preset) else "  옵션 기본값 그대로")
+        for line in describe_preset(preset):
+            print(f"    {line}")
+        return 0
+    if args.action == "delete":
+        presets.delete_preset(args.name)
+        print(f"'{args.name}' 프리셋을 지웠습니다.", file=sys.stderr)
+        return 0
+    base = presets.get_preset(" ".join(args.base)) if args.base else None
+    cues = cue_options_from_args(args, base.cues if base else None)
+    recognition = recognition_from_args(args, base.recognition if base else None)
+    existed = any(p.name.casefold() == " ".join(args.name.split()).casefold() for p in presets.load_user_presets())
+    saved = presets.save_preset(args.name, recognition, cues, overwrite=True)
+    print(f"'{saved.name}' 프리셋을 {'바꿨' if existed else '저장했'}습니다.", file=sys.stderr)
+    for line in describe_preset(saved):
+        print(f"    {line}", file=sys.stderr)
+    return 0
+
+
+def cmd_lists(args) -> int:
+    lists = textlists.load_text_lists()
+    kind = args.kind
+    if kind is None:
+        print(f"텍스트 정리 목록 (파일: {textlists.text_lists_path()})")
+        print(f"  찾아 바꾸기 ({len(lists.replacements)}개, 위에서부터 차례로 적용):")
+        for k, rule in enumerate(lists.replacements, start=1):
+            print(f"    {k}. {rule.find}{textlists.EXPORT_ARROW}{rule.replace}")
+        for lang in sorted(lists.fillers):
+            if lists.fillers[lang]:
+                print(f"  추임새 [{lang}]: {', '.join(lists.fillers[lang])}")
+        print(f"  비속어: {', '.join(lists.profanity)}")
+        print(f"  비속어 예외: {', '.join(lists.profanity_exceptions)}")
+        return 0
+    if kind == "replace":
+        for find, replacement in args.add or []:
+            lists.add_replacement(find, replacement)
+        for find in args.remove or []:
+            if not lists.remove_replacement(find):
+                print(f"찾아 바꾸기 목록에 없습니다: {find}", file=sys.stderr)
+        if args.move:
+            find, position = args.move
+            if not position.isdigit() or int(position) < 1:
+                print(f"순서는 1 이상의 숫자로 적어 주세요 (1 = 맨 위): {position}", file=sys.stderr)
+                return 2
+            lists.move_replacement(find, int(position))
+        if args.reset:
+            lists.replacements = []
+        if args.import_file:
+            count = textlists.import_replacements(lists, Path(args.import_file), replace_all=args.replace_all)
+            print(f"규칙 {count}개를 가져왔습니다.", file=sys.stderr)
+        if args.export_file:
+            textlists.export_replacements(lists, Path(args.export_file))
+            print(f"내보냈습니다: {args.export_file}", file=sys.stderr)
+        shown = [f"{r.find}{textlists.EXPORT_ARROW}{r.replace}" for r in lists.replacements]
+    else:
+        if kind == "fillers":
+            if not args.language:
+                print("추임새 목록은 언어를 적어 주세요 (예: lists fillers ko --add 그러니까).", file=sys.stderr)
+                return 2
+            if args.reset:
+                lists.reset_fillers(args.language)
+            lists.add_fillers(args.language, args.add_words or [])
+            lists.remove_fillers(args.language, args.remove_words or [])
+            shown = lists.fillers_for(args.language)
+        else:
+            name = "profanity" if kind == "profanity" else "profanity_exceptions"
+            if args.reset:
+                setattr(lists, name, list(getattr(textlists, "DEFAULT_" + name.upper())))
+            drop = set(args.remove_words or [])
+            setattr(lists, name, textlists.unique_entries([w for w in getattr(lists, name) if w not in drop] + (args.add_words or [])))
+            shown = getattr(lists, name)
+    textlists.save_text_lists(lists)
+    print(f"{kind}: " + (", ".join(shown) if shown else "(비어 있음)"))
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -279,15 +466,59 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
                       help="개발·시험용. 기본(auto): 컴퓨터에 맞춰 자동 (SPEC.md 3장)")
     p_tr.add_argument("--json", help="인식 결과(단어별 시간)를 JSON 으로도 저장 (rebuild 로 다시 쓸 수 있음)")
+    add_preset_argument(p_tr)
+    add_recognition_arguments(p_tr)
     add_cue_option_arguments(p_tr)
+    _add_premiere_argument(p_tr)
     p_tr.set_defaults(func=cmd_transcribe)
 
     p_re = sub.add_parser("rebuild", help="저장한 인식 결과(JSON)로 자막만 다시 만들기 (AI 를 다시 돌리지 않음)")
     p_re.add_argument("transcript", help="transcribe --json 으로 저장한 인식 결과")
     p_re.add_argument("-o", "--output", help="저장할 SRT 경로 (기본: 인식 결과와 같은 폴더, 같은 이름.srt)")
+    add_preset_argument(p_re)
     add_cue_option_arguments(p_re)
+    _add_premiere_argument(p_re)
     p_re.set_defaults(func=cmd_rebuild)
+
+    sub.add_parser("presets", help="프리셋 목록").set_defaults(func=cmd_presets)
+    p_pr = sub.add_parser("preset", help="프리셋 보기·저장·지우기")
+    pr_sub = p_pr.add_subparsers(dest="action", required=True)
+    pr_show = pr_sub.add_parser("show", help="프리셋이 기본값에서 바꾼 옵션 보기")
+    pr_show.add_argument("name", nargs="+", help="프리셋 이름 (띄어쓰기가 있어도 따옴표 없이 됨)")
+    pr_del = pr_sub.add_parser("delete", help="내 프리셋 지우기")
+    pr_del.add_argument("name", nargs="+", help="프리셋 이름 (띄어쓰기가 있어도 따옴표 없이 됨)")
+    pr_save = pr_sub.add_parser("save", help="옵션을 내 프리셋으로 저장 (같은 이름이 있으면 바꿈)")
+    pr_save.add_argument("name", nargs="+", help="프리셋 이름 (띄어쓰기가 있어도 따옴표 없이 됨)")
+    pr_save.add_argument("--from", dest="base", nargs="+", metavar="프리셋", help="이 프리셋에서 시작 (기본: 옵션 기본값)")
+    add_recognition_arguments(pr_save)
+    add_cue_option_arguments(pr_save)
+    p_pr.set_defaults(func=cmd_preset)
+
+    p_li = sub.add_parser("lists", help="텍스트 정리 목록(추임새·비속어·찾아 바꾸기) 보기·고치기")
+    li_sub = p_li.add_subparsers(dest="kind")
+    li_re = li_sub.add_parser("replace", help="찾아 바꾸기 목록")
+    li_re.add_argument("--add", nargs=2, action="append", metavar=("찾을말", "바꿀말"), help="규칙 추가 (같은 찾을 말이면 고침)")
+    li_re.add_argument("--remove", action="append", metavar="찾을말", help="규칙 지우기")
+    li_re.add_argument("--move", nargs=2, metavar=("찾을말", "순서"), help="규칙 순서 바꾸기 (1 = 맨 위)")
+    li_re.add_argument("--import", dest="import_file", metavar="파일", help="파일에서 가져오기 (한 줄에 '찾을 말 → 바꿀 말')")
+    li_re.add_argument("--replace-all", action="store_true", help="가져올 때 지금 목록을 지우고 바꿈 (기본: 합치기)")
+    li_re.add_argument("--export", dest="export_file", metavar="파일", help="파일로 내보내기")
+    li_re.add_argument("--reset", action="store_true", help="목록 비우기")
+    for kind, text in (("fillers", "추임새 목록 (언어별)"), ("profanity", "비속어 목록"),
+                       ("profanity-exceptions", "비속어 예외 (이 낱말 안에 있으면 비속어로 보지 않음)")):
+        li_kind = li_sub.add_parser(kind, help=text)
+        if kind == "fillers":
+            li_kind.add_argument("language", nargs="?", help="언어 코드 (ko, en, ja …)")
+        li_kind.add_argument("--add", dest="add_words", nargs="+", metavar="낱말", help="넣기")
+        li_kind.add_argument("--remove", dest="remove_words", nargs="+", metavar="낱말", help="빼기")
+        li_kind.add_argument("--reset", action="store_true", help="기본 목록으로 되돌리기")
+    p_li.set_defaults(func=cmd_lists)
     return parser
+
+
+def _add_premiere_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--premiere", action="store_true",
+                        help="Premiere용: 영상이 키프레임으로 시작하지 않아 Premiere가 앞부분을 잘라 내면 자막도 그만큼 당김")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -303,6 +534,9 @@ def main(argv: list[str] | None = None) -> int:
     except OptionError as error:
         print(f"옵션 오류: {error}", file=sys.stderr)
         return 2
+    except SettingsError as error:
+        print(f"오류: {error}", file=sys.stderr)
+        return 1
     except (TranscribeError, envs.EngineEnvError) as error:
         print(f"오류: {error}", file=sys.stderr)
         return 1

@@ -106,6 +106,18 @@ def plugin_js() -> PluginJs:
 # ── 자막 엔진 테스트 도우미 (2단계) ──
 
 
+@pytest.fixture(autouse=True)
+def isolated_settings(tmp_path, monkeypatch) -> Path:
+    """모든 테스트: 프리셋·텍스트 정리 목록 파일을 임시 폴더로 (사용자의 진짜 설정을 읽거나 바꾸지 않게).
+    저장 폴더 전체를 바꾸지 않는 것은 진짜 AI 시험(test_engine_whisperx_real.py)이 받아 둔 모델을 써야 해서."""
+    from clipcaption.engine import presets, textlists
+
+    folder = tmp_path / "settings"
+    monkeypatch.setattr(presets, "presets_path", lambda: folder / presets.FILE_NAME)
+    monkeypatch.setattr(textlists, "text_lists_path", lambda: folder / textlists.FILE_NAME)
+    return folder
+
+
 @pytest.fixture
 def data_dir(tmp_path, monkeypatch) -> Path:
     """이 프로그램의 저장 폴더를 임시 폴더로 바꾼다 (진짜 저장 폴더를 건드리지 않게)"""

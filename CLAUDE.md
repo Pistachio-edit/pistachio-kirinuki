@@ -27,7 +27,7 @@
 | 1 | 완료 | 2026-12-07 | UXP 시험판. 연결은 `localhost`만 됨, 자막 올리기는 반자동(원본 모니터 [덮어쓰기] 한 번), 겹침은 먼저 시작한 클립 우선 — SPEC 2장·4.3에 기록 |
 | 2 | 완료 | 2026-12-08 | 명령줄 `clipcaption-engine transcribe` → SRT (테스트 영상 8분 16초 → large-v3 float32, Mac CPU 약 2분 35초). 자막 시간: 말소리 찾기 → Whisper가 문장 시간 표시 → 문장 안에서만 단어 정렬 (WhisperX 기본 방식은 수 초~10초 넘게 어긋나서 바꿈, SPEC 3장). 짧은 자막 최소 1초. 짧은 외침 빠짐은 5단계로. GitHub 자동 테스트는 Windows만(Mac은 이 Mac에서). 미리보기는 번호 붙인 SRT만. 자막 AI는 Whisper+WhisperX 하나·모델 고르기 없음·설치 때 자동 설치로 결정(Qwen3-ASR 비교 후 제외). Mac 가속 방식은 4단계. 남은 것: GitHub 사용자 이름 변경 여부 |
 | 3-1 | 완료 | 2026-12-09 | 자막 옵션 ① 전부 (기본값·동작은 SPEC 4.1 "3-1단계에서 정한 기본값과 동작"). `rebuild`로 AI 없이 옵션만 바꿔 다시 만들기, 테스트 영상 인식 결과는 `build/stt-test/게임 방송.transcript.json`(3-2단계에서 재사용). Premiere용 `--premiere`(첫 키프레임만큼 당김) 추가. 사용자 확인으로 고친 것: 1초도 못 보여 줄 짧은 문장은 다음 문장과 합침(기본 151→132개), 숏폼은 N단어 이하 또는 N×4자 이하(2단어 222→173개), 여분은 최소 표시 시간 뒤에 더하고 앞 여분이 먼저. 최신 미리보기(Premiere용): `test-media/게임 방송 (9).srt`(기본), `(10)`(숏폼 2단어), `(11)`(부호 빼기·앞 0.2/뒤 0.3초 여분·이어 붙이기·60fps). "헉!"·"아 그래?" 시간 틀림, "어 맞네" 0.15초 이른 시작은 인식 문제라 5단계 (SPEC 3장) |
-| 3-2 | 다음 차례 | | 자막 옵션 ②: 텍스트 정리, 고급 옵션, 프리셋 |
+| 3-2 | 완료 | 2026-12-09 | 자막 옵션 ② 전부 (SPEC 4.1 "3-2단계에서 정한 기본값과 동작"). 텍스트 정리 6가지(기본 모두 꺼짐 — 2단계 결과와 같음), 고급 옵션 2가지(음성 감지 민감도·인식 힌트, 기본 = 지금까지 값), 기본 프리셋 4개(대본 있음은 6단계) + 내 프리셋 저장·불러오기(`presets.json`), 목록(`text-lists.json`, 기본값과 다른 것만 저장). 사용자 확인으로 고친 것: 정확도/속도 옵션 통째로 없앰(늘 가장 정확한 설정, '빠르게'·'균형' 없음), 게임 방송 프리셋의 앞 여분(0.2초) 뺌. 최종 검토로 고친 것: 낱말을 뺄 때 문장 끝 부호는 앞 낱말로 옮김("알았어 음. 가자." → "알았어. 가자."), 띄어 쓴 "3 개" → "세 개". 미리보기(Premiere용 60fps): `test-media/게임 방송 (15) 게임 방송 앞 여분 없음.srt`(최신 게임 방송 프리셋), `(13) 텍스트 정리`(추임새·반복어·비속어 가리기·숫자 한글), `(14) 숏폼 프리셋`. 인식 힌트는 적은 낱말을 지어낼 수 있음 (SPEC 4.1) |
 
 ## 폴더 구조
 
@@ -36,7 +36,7 @@ app-identity.toml   이름·내부 ID·엔진 포트 — 이 파일 한 곳에�
 SPEC.md             설계서 (기준)
 src/clipcaption/    앱 파이썬 코드 (clipcaption = 이름과 무관한 내부 코드명)
   identity.py         app-identity.toml 읽기 → get_identity()
-  common/             공통: 설정, 저장 폴더, 설치 목록, 저장공간, 업데이트 (8·9단계)
+  common/             공통: 저장 폴더(paths), 설정 파일 읽기·저장(storage), 설치 목록·저장공간·업데이트 (8·9단계)
   engine/             STT 엔진: 후처리, 내보내기, 로컬 서버 (2~8단계)
     cli.py              명령줄 실행 (clipcaption-engine)
     transcribe.py       흐름: ffmpeg 소리 뽑기 → AI 작업 프로세스 → 인식 결과
@@ -46,8 +46,12 @@ src/clipcaption/    앱 파이썬 코드 (clipcaption = 이름과 무관한 내�
     workers/            엔진 환경에서 실행되는 AI 작업 프로세스 (앱 코드를 불러오지 않음)
     transcript.py       인식 결과 (엔진 공통 모양, JSON 저장·불러오기)
     languages.py        자막 언어 목록 (Whisper 100개, 단어 시간 정밀 여부)
-    options.py          자막 옵션 — 기본값·허용 범위는 여기 한 곳 (3-1단계)
+    options.py          자막 옵션·고급 옵션 — 기본값·허용 범위·화면 이름은 여기 한 곳 (3-1·3-2단계)
+    presets.py          프리셋: 기본 4개 + 내 프리셋 저장·불러오기 (설정 폴더 presets.json)
     cues.py             인식 결과 → 자막 블록 (나누기 흐름)
+    textclean.py        텍스트 정리 (소리 태그, 추임새, 반복어, 숫자, 찾아 바꾸기, 비속어 — 시간 유지)
+    textlists.py        추임새·비속어·찾아 바꾸기 목록 (기본값 + 사용자 편집, 설정 폴더 text-lists.json)
+    numbers_ko.py       한국어 숫자 표기 ("삼십 분" ↔ "30분")
     punctuation.py      문장부호 빼기, 문장 끝 알아보기
     linebreak.py        자연스러운 줄바꿈 (끊을 자리 점수, 나누기)
     timing.py           시간 정리 (여분, 표시 시간, 읽기 속도, 이어 붙이기, 프레임, 최소 간격)
@@ -72,7 +76,11 @@ test-media/         사용자 테스트 영상 — git에 올리지 않음
 - 플러그인 빌드: `uv run python scripts/build_premiere_plugin.py` (UXP Developer Tools에서 `build/premiere-plugin/manifest.json`을 Load & Watch)
 - 1단계 테스트 서버: `uv run python scripts/uxp_test_server.py` (진짜 엔진은 8단계)
 - 자막 엔진 (명령줄, 2단계): `uv run clipcaption-engine status` / `install whisperx` / `languages` / `transcribe <영상> [--language ko --start 1:30 --end 2:00 -o 저장.srt --json 결과.json] [자막 옵션]`
-  - 자막 옵션만 바꿔 다시 만들기 (AI 다시 안 돌림, 몇 초): `rebuild 결과.json [-o 저장.srt] [자막 옵션]`. 옵션 목록은 `rebuild --help` (예: `--shortform 2`, `--remove-punctuation .,`, `--fps 60 --lead-in 200 --chain`).
+  - 자막 옵션만 바꿔 다시 만들기 (AI 다시 안 돌림, 몇 초): `rebuild 결과.json [-o 저장.srt] [--preset 이름] [자막 옵션]`. 옵션 목록은 `rebuild --help` (예: `--shortform 2`, `--remove-punctuation .,`, `--fps 60 --lead-in 200 --chain`, `--fillers --repeats --profanity mask --numbers hangul`). 프리셋 위에 준 옵션이 덮어쓴다 (끄기: `--no-chain`, `--shortform 0`, `--fps off`).
+  - 고급 옵션 (transcribe만): `--sensitivity low|normal|high`, `--hint "문장"`. 정확도/속도 옵션은 없다 (늘 가장 정확한 설정 — 사용자 결정).
+  - 프리셋 (3-2단계): `presets` / `preset show 게임 방송` / `preset save 이름 [--from 프리셋] [옵션]` / `preset delete 이름`.
+  - 텍스트 정리 목록: `lists` (보기) / `lists replace --add 유튭 유튜브` (`--remove`, `--move 찾을말 1`, `--import 파일`, `--export 파일`, `--reset`) / `lists fillers ko --add 막` / `lists profanity --add …` / `lists profanity-exceptions --add …`.
+  - 프리셋·목록 파일은 설정 폴더(Mac은 저장 폴더와 같음). 자동 테스트는 이 파일들을 임시 폴더로 바꿔서 돈다 (`tests/conftest.py` `isolated_settings`).
   - 사용자에게 보여 줄 미리보기는 영상 옆에 `게임 방송 (번호) 짧은 설명.srt`로 (예: `게임 방송 (12) 숏폼 개선.srt`, SPEC 7장). 번호는 계속 늘리고 예전 파일 이름은 바꾸지 않는다. `-o`로 이름을 직접 준다.
   - **Premiere용 `--premiere`**: 영상이 키프레임으로 시작하지 않으면 Premiere가 앞부분을 잘라 내므로 자막을 그만큼 당긴다 (SPEC 4.3, 테스트 영상 1.183초). 사용자는 Premiere(`test-media/test timeline.prproj`, 60fps 시퀀스)에서 확인하므로 미리보기는 `--premiere`로 만든다. 프레임 맞춤(`--fps`)은 시퀀스와 같은 값(테스트 영상 60).
   - 엔진 환경·모델·캐시는 저장 폴더(Mac `~/Library/Application Support/clipcaption`)에 생긴다. 테스트 때 위치를 바꾸려면 환경 변수 `CLIPCAPTION_DATA_DIR`.

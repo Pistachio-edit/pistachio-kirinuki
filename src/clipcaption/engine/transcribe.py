@@ -19,6 +19,7 @@ from pathlib import Path
 from clipcaption.common import paths
 from clipcaption.engine import audio
 from clipcaption.engine.envs import EngineEnv, EngineEnvError, get_env
+from clipcaption.engine.options import RecognitionOptions
 from clipcaption.engine.process import hidden_window_flags
 from clipcaption.engine.transcript import Transcript
 
@@ -43,6 +44,7 @@ class TranscribeRequest:
     start: float | None = None  # 초. 주면 그 구간만 처리 (Premiere 클립의 in/out 등)
     end: float | None = None
     device: str = "auto"
+    recognition: RecognitionOptions = RecognitionOptions()  # 고급 옵션: 음성 감지 민감도, 인식 힌트
 
 
 def worker_script(engine: str) -> Path:
@@ -116,6 +118,16 @@ def run_worker(env: EngineEnv, job: dict, job_dir: Path, on_event: EventCallback
     return json.loads(output_file.read_text(encoding="utf-8"))
 
 
+def recognition_job(recognition: RecognitionOptions) -> dict:
+    """고급 옵션 → AI 작업 프로세스 요청 값 (workers/whisperx_worker.py 의 asr_settings 가 읽는다)"""
+    onset, offset = recognition.vad_thresholds
+    return {
+        "vad_onset": onset,
+        "vad_offset": offset,
+        "initial_prompt": recognition.hint or None,
+    }
+
+
 def transcribe(request: TranscribeRequest, on_event: EventCallback | None = None) -> Transcript:
     """파일 하나를 인식한다. 결과의 시간은 원본 파일 기준 (구간만 처리해도)."""
     env = _validate(request)
@@ -133,6 +145,7 @@ def transcribe(request: TranscribeRequest, on_event: EventCallback | None = None
             "language": request.language,
             "models_dir": str(paths.models_dir()),
             "device": request.device,
+            **recognition_job(request.recognition),
         }
         data = run_worker(env, job, job_dir, on_event)
     except audio.AudioError as error:
@@ -146,4 +159,5 @@ def transcribe(request: TranscribeRequest, on_event: EventCallback | None = None
     if request.start:
         transcript = transcript.shifted(request.start)
     transcript.keyframe_offset = audio.keyframe_offset(media)  # Premiere용 자막에 쓴다 (SPEC.md 4.3)
+    transcript.info["recognition"] = request.recognition.to_dict()  # 어떤 고급 옵션으로 받아 적었는지 남긴다
     return transcript

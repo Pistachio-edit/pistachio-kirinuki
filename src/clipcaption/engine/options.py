@@ -1,11 +1,12 @@
 """자막 옵션 (SPEC.md 4.1) — 기본값과 허용 범위를 이 파일 한 곳에서 정한다.
 
-인식 결과(단어별 시간)를 자막 블록으로 만드는 옵션이다. AI 를 다시 돌리지 않고 이 옵션만 바꿔
-자막을 다시 만들 수 있다 (명령줄 rebuild, 9단계 미리보기).
-인식 자체에 쓰는 옵션(언어)은 engine/transcribe.py 의 TranscribeRequest 에 있다.
+- CueOptions: 인식 결과(단어별 시간)를 자막 블록으로 만드는 옵션 (텍스트 정리·문장부호·줄바꿈·타이밍).
+  AI 를 다시 돌리지 않고 이 옵션만 바꿔 자막을 다시 만들 수 있다 (명령줄 rebuild, 9단계 미리보기).
+- RecognitionOptions: AI 가 받아 적을 때 쓰는 고급 옵션 (음성 감지 민감도, 인식 힌트 문장).
+  바꾸면 다시 받아 적어야 한다. 언어는 파일마다 고르므로 engine/transcribe.py 의 TranscribeRequest 에 있다.
 
-GUI(9단계)·Premiere 플러그인(11단계)·프리셋(3-2단계)이 모두 이 모양을 쓴다.
-JSON 으로 주고받을 때는 to_dict() / from_dict().
+GUI(9단계)·Premiere 플러그인(11단계)·프리셋(engine/presets.py)이 모두 이 모양을 쓴다.
+JSON 으로 주고받을 때는 to_dict() / from_dict(). 화면에 보일 이름은 OPTION_LABELS / CHOICE_LABELS.
 """
 
 from __future__ import annotations
@@ -31,6 +32,65 @@ DEFAULT_GAP_FPS = Fraction(30)
 PUNCTUATION_OPTIONS = {"keep_period": ".", "keep_comma": ",", "keep_question": "?", "keep_exclamation": "!"}
 
 
+# 고르는 옵션의 값 (텍스트 정리 — SPEC.md 4.1 '텍스트 정리')
+PROFANITY_MODES = ("off", "mask", "remove")  # 비속어: 끄기 / ***로 가리기 / 삭제
+NUMBER_STYLES = ("keep", "digits", "hangul")  # 숫자 표기: 그대로 / 아라비아 숫자로 / 한글로 (한국어만)
+SOUND_TAG_MODES = ("keep", "remove")  # 소리 태그 (웃음)·[음악]: 유지 / 제거
+
+# 고급 옵션 (SPEC.md 4.1 '고급 옵션').
+# '정확도/속도' 옵션은 없다: 늘 가장 정확한 설정(Whisper 가 후보 5개를 비교, workers/whisperx_worker.py
+# BEAM_SIZE)으로 받아 적는다 — 정확도 우선 (SPEC.md 3장, 2026-12-09 사용자 결정으로 '빠르게'·'균형' 뺌).
+# 음성 감지 민감도 → 말소리 구간 감지(VAD)의 시작·끝 기준값. 낮을수록 작은 소리까지 말소리로 잡는다.
+# '보통' 은 WhisperX 기본값 (2단계부터 쓰던 값)
+SPEECH_SENSITIVITY_VAD = {"low": (0.65, 0.5), "normal": (0.5, 0.363), "high": (0.35, 0.25)}
+MAX_HINT_CHARS = 200  # 인식 힌트 문장 최대 글자 수 (Whisper 는 힌트를 약 220 토큰까지만 본다)
+
+_CHOICES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "profanity": ("비속어 필터", PROFANITY_MODES),
+    "numbers": ("숫자 표기", NUMBER_STYLES),
+    "sound_tags": ("소리 태그", SOUND_TAG_MODES),
+}
+
+# 화면·명령줄에 보일 이름 (GUI 9단계도 이것을 쓴다)
+OPTION_LABELS: dict[str, str] = {
+    "remove_fillers": "추임새 제거",
+    "remove_repeats": "반복어 제거",
+    "profanity": "비속어 필터",
+    "apply_replacements": "찾아 바꾸기 목록 적용",
+    "numbers": "숫자 표기",
+    "sound_tags": "소리 태그",
+    "keep_period": "마침표(.) 넣기",
+    "keep_comma": "쉼표(,) 넣기",
+    "keep_question": "물음표(?) 넣기",
+    "keep_exclamation": "느낌표(!) 넣기",
+    "max_chars_per_line": "줄당 최대 글자 수",
+    "max_lines": "자막당 최대 줄 수",
+    "natural_breaks": "자연스러운 줄바꿈",
+    "balance_lines": "줄 길이 균형",
+    "sentence_split": "문장 단위 분리",
+    "shortform_words": "숏폼 모드(단어 수)",
+    "pause_split": "말이 끊기면 새 자막(초)",
+    "lead_in_ms": "앞 여분(ms)",
+    "lead_out_ms": "뒤 여분(ms)",
+    "chain": "이어 붙이기",
+    "chain_max_gap": "이어 붙이기 간격(초)",
+    "fps": "프레임 맞춤",
+    "min_gap_frames": "최소 간격(프레임)",
+    "max_cps": "읽기 속도 제한(초당 글자 수)",
+    "min_duration": "최소 표시 시간(초)",
+    "max_duration": "최대 표시 시간(초)",
+    "speech_sensitivity": "음성 감지 민감도",
+    "hint": "인식 힌트 문장",
+}
+CHOICE_LABELS: dict[str, dict[str, str]] = {
+    "profanity": {"off": "끄기", "mask": "***로 가리기", "remove": "삭제"},
+    "numbers": {"keep": "그대로", "digits": "아라비아 숫자로", "hangul": "한글로"},
+    "sound_tags": {"keep": "유지", "remove": "제거"},
+    "speech_sensitivity": {"low": "낮음 (게임 소리·잡음을 덜 잡음)", "normal": "보통",
+                           "high": "높음 (작은 목소리까지 잡음)"},
+}
+
+
 class OptionError(ValueError):
     """옵션 값이 허용 범위를 벗어났을 때 (메시지는 사용자에게 그대로 보여 줄 수 있는 문장)"""
 
@@ -51,6 +111,7 @@ _RANGES: dict[str, tuple[str, float, float]] = {
 }
 _INT_FIELDS = {"max_chars_per_line", "max_lines", "shortform_words", "lead_in_ms", "lead_out_ms", "min_gap_frames"}
 _BOOL_FIELDS = {
+    "remove_fillers", "remove_repeats", "apply_replacements",
     "keep_period", "keep_comma", "keep_question", "keep_exclamation",
     "natural_breaks", "balance_lines", "sentence_split", "chain",
 }
@@ -58,6 +119,14 @@ _BOOL_FIELDS = {
 
 @dataclass(frozen=True)
 class CueOptions:
+    # ── 텍스트 정리 (engine/textclean.py, 목록은 engine/textlists.py) ──
+    remove_fillers: bool = False  # 추임새("음", "어") 빼기 — 끝이 ? ! 인 것("어?")은 반응이라 남긴다
+    remove_repeats: bool = False  # 말 더듬 정리: "뭐 뭐 뭐" → "뭐", "그 그 그래서" → "그래서"
+    profanity: str = "off"  # 비속어: off / mask(***) / remove
+    apply_replacements: bool = True  # 찾아 바꾸기 목록 적용 (목록이 비어 있으면 바뀌는 것 없음)
+    numbers: str = "keep"  # 숫자 표기: keep / digits("삼십 분" → "30분") / hangul("30분" → "삼십 분"). 한국어만
+    sound_tags: str = "keep"  # 소리 태그 (웃음)·[음악]·♪: keep / remove
+
     # ── 문장부호: 각각 넣기(True) / 빼기(False) ──
     keep_period: bool = True
     keep_comma: bool = True
@@ -89,9 +158,12 @@ class CueOptions:
     max_duration: float = 7.0
 
     def __post_init__(self) -> None:
+        for name, (label, allowed) in _CHOICES.items():
+            if getattr(self, name) not in allowed:
+                raise OptionError(f"{label} 은(는) {' / '.join(allowed)} 중 하나여야 합니다: {getattr(self, name)!r}")
         for name in _BOOL_FIELDS:
             if not isinstance(getattr(self, name), bool):
-                raise OptionError(f"{name} 은(는) 켜기/끄기(true/false) 값이어야 합니다.")
+                raise OptionError(f"{OPTION_LABELS.get(name, name)} 은(는) 켜기/끄기(true/false) 값이어야 합니다.")
         for name, (label, low, high) in _RANGES.items():
             value = getattr(self, name)
             if value is None and name in ("max_chars_per_line", "shortform_words", "max_cps"):
@@ -140,6 +212,59 @@ class CueOptions:
             raise OptionError("옵션은 이름: 값 목록이어야 합니다.")
         names = {f.name for f in fields(cls)}
         return cls(**{key: value for key, value in data.items() if key in names})
+
+
+@dataclass(frozen=True)
+class RecognitionOptions:
+    """AI 가 받아 적을 때 쓰는 고급 옵션 (SPEC.md 4.1 '고급 옵션', 화면에서는 기본으로 숨김)."""
+
+    speech_sensitivity: str = "normal"  # 음성 감지 민감도 low / normal / high (SPEECH_SENSITIVITY_VAD)
+    hint: str = ""  # 인식 힌트 문장: 영상 주제·용어 (Whisper 의 initial prompt)
+
+    def __post_init__(self) -> None:
+        if self.speech_sensitivity not in SPEECH_SENSITIVITY_VAD:
+            raise OptionError(
+                f"음성 감지 민감도는 {' / '.join(SPEECH_SENSITIVITY_VAD)} 중 하나여야 합니다: {self.speech_sensitivity!r}"
+            )
+        if not isinstance(self.hint, str):
+            raise OptionError("인식 힌트 문장은 글자여야 합니다.")
+        hint = " ".join("".join(c if c.isprintable() else " " for c in self.hint).split())  # 줄바꿈·제어 문자 → 띄어쓰기
+        if len(hint) > MAX_HINT_CHARS:
+            raise OptionError(f"인식 힌트 문장은 {MAX_HINT_CHARS}자까지 쓸 수 있습니다 (지금 {len(hint)}자).")
+        object.__setattr__(self, "hint", hint)
+
+    @property
+    def vad_thresholds(self) -> tuple[float, float]:
+        """말소리 구간 감지의 (시작, 끝) 기준값"""
+        return SPEECH_SENSITIVITY_VAD[self.speech_sensitivity]
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> RecognitionOptions:
+        if not isinstance(data, dict):
+            raise OptionError("옵션은 이름: 값 목록이어야 합니다.")
+        names = {f.name for f in fields(cls)}
+        return cls(**{key: value for key, value in data.items() if key in names})
+
+
+def changed_fields(options, base) -> list[str]:
+    """두 옵션(같은 종류)에서 값이 다른 옵션 이름 (프리셋에서 바꾼 것 '변경됨' 표시 — SPEC.md 4.4)"""
+    return [f.name for f in fields(options) if getattr(options, f.name) != getattr(base, f.name)]
+
+
+def describe_value(name: str, value) -> str:
+    """옵션 값을 사람이 읽을 글로 (명령줄 preset show, GUI 9단계)"""
+    if name in CHOICE_LABELS:
+        return CHOICE_LABELS[name].get(value, str(value))
+    if isinstance(value, bool):
+        return "켜기" if value else "끄기"
+    if value is None:
+        return "언어별 기본값" if name == "max_chars_per_line" else "끄기"
+    if value == "":
+        return "(없음)"
+    return _fmt(value) if isinstance(value, (int, float)) else str(value)
 
 
 def _fmt(value: float) -> str:

@@ -24,6 +24,8 @@
     models_dir  모델을 받아 둘 폴더 (이 프로그램의 저장 폴더 안)
     device      "auto" / "cpu" / "cuda"
     batch_size  null 이면 자동, threads: null 이면 자동
+    vad_onset, vad_offset   말소리 구간 감지 기준값 (기본 0.5 / 0.363 = WhisperX 기본. 고급 옵션 '음성 감지 민감도')
+    initial_prompt          인식 힌트 문장 (없으면 null. 고급 옵션 '인식 힌트 문장')
 
 표준 출력: 한 줄에 JSON 하나 (앱이 읽는 진행 상황)
     {"event": "stage", "stage": "load_model" | "download_model" | "detect_speech" | "transcribe" | "load_align_model" | "align"}
@@ -45,6 +47,11 @@ import wave
 from pathlib import Path
 
 SAMPLE_RATE = 16000
+# Whisper 가 한 번에 비교하는 후보 수. 늘 가장 정확한 설정 5 (faster-whisper 기본값)로 고정한다 —
+# 정확도/속도를 고르는 옵션은 없다 (SPEC.md 3장 정확도 우선, 2026-12-09 사용자 결정).
+BEAM_SIZE = 5
+DEFAULT_VAD_ONSET = 0.5  # WhisperX 기본값
+DEFAULT_VAD_OFFSET = 0.363
 
 _events = None  # main() 에서 진행 상황 전용 통로를 연다 (그 전에는 표준 출력)
 
@@ -158,10 +165,24 @@ def speech_turns(chunks: list) -> list:
     return [tuple(turn) for chunk in chunks for turn in chunk.get("segments", [])]
 
 
-def transcribe_chunks(model, audio, chunks: list, language, batch_size: int, on_progress=None):
+def asr_settings(request: dict) -> dict:
+    """요청의 고급 옵션 → 말소리 찾기·인식 힌트 설정 (없으면 2단계부터 쓰던 기본값)"""
+    prompt = str(request.get("initial_prompt") or "").strip()
+    return {
+        "vad_options": {
+            "vad_onset": float(request.get("vad_onset") or DEFAULT_VAD_ONSET),
+            "vad_offset": float(request.get("vad_offset") or DEFAULT_VAD_OFFSET),
+        },
+        "initial_prompt": prompt or None,
+    }
+
+
+def transcribe_chunks(model, audio, chunks: list, language, batch_size: int, on_progress=None,
+                      initial_prompt: str | None = None):
     """묶음들을 Whisper 로 한꺼번에(batch) 받아 적는다. 문장 시간 표시와 단어 시간(Whisper 자체)을 켠다.
+    후보는 늘 BEAM_SIZE(5)개를 비교한다 (가장 정확한 설정).
     한 번에 batch_size 묶음씩 넘긴다 (긴 영상에서 메모리를 너무 쓰지 않고, 진행률도 자주 알리도록).
-    언어를 정하지 않았으면 첫 번째에서 감지한 언어를 계속 쓴다.
+    언어를 정하지 않았으면 첫 번째에서 감지한 언어를 계속 쓴다. initial_prompt(인식 힌트)는 묶음마다 앞에 붙는다.
     반환: (구간 목록 [{start, end, text, words}], 언어)"""
     from faster_whisper import BatchedInferencePipeline
 
@@ -176,7 +197,7 @@ def transcribe_chunks(model, audio, chunks: list, language, batch_size: int, on_
     for k in range(0, len(clips), group):
         part = clips[k:k + group]
         found, info = pipeline.transcribe(
-            audio, language=language, batch_size=batch_size, beam_size=5,
+            audio, language=language, batch_size=batch_size, beam_size=BEAM_SIZE, initial_prompt=initial_prompt,
             without_timestamps=False, word_timestamps=True, clip_timestamps=part,
         )
         for seg in found:
@@ -231,6 +252,7 @@ def run(request: dict) -> None:
     batch_size = request.get("batch_size") or (16 if device == "cuda" else 8)
     threads = request.get("threads") or max(1, os.cpu_count() or 4)
     language = request.get("language") or None
+    settings = asr_settings(request)
 
     audio = read_wav(Path(request["audio"]))
 
@@ -238,7 +260,7 @@ def run(request: dict) -> None:
     model = load_cached_first(
         lambda cached: whisperx.load_model(
             request["model"], device, compute_type=compute_type, language=language,
-            vad_method="pyannote", threads=threads, local_files_only=cached,
+            vad_method="pyannote", vad_options=settings["vad_options"], threads=threads, local_files_only=cached,
         )
     )
 
@@ -248,6 +270,7 @@ def run(request: dict) -> None:
     segments, detected = transcribe_chunks(
         model, audio, chunks, language, batch_size,
         on_progress=lambda p: emit("progress", stage="transcribe", percent=round(float(p), 1)),
+        initial_prompt=settings["initial_prompt"],
     )
     del model
 
@@ -288,8 +311,11 @@ def run(request: dict) -> None:
         "versions": {name: version(name) for name in ("whisperx", "torch", "faster-whisper")},
         "segments": clean_segments(segments),
         "speech": clean_turns(speech_turns(chunks)),
+        "settings": {"beam_size": BEAM_SIZE, **settings["vad_options"],
+                     "initial_prompt": bool(settings["initial_prompt"])},
     }
-    emit("info", language=detected, device=device, aligned=aligned, align_error=align_error, compute_type=compute_type)
+    emit("info", language=detected, device=device, aligned=aligned, align_error=align_error, compute_type=compute_type,
+         beam_size=BEAM_SIZE)
     out_path = Path(request["output"])
     tmp_path = out_path.with_suffix(".tmp")
     tmp_path.write_text(json.dumps(output, ensure_ascii=False), encoding="utf-8")

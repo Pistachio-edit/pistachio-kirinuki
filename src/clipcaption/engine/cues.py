@@ -3,14 +3,15 @@
 흐름:
   1. 단어 시간 채우기 — 정렬에 실패한 단어(숫자 등)에 앞뒤 시간을 나눠 줌
   2. 늘어진 단어 고치기 — AI 가 비정상적으로 길게 늘여 놓은 단어를 말소리 구간에 맞춰 줄임 (2단계)
-  3. 낱말 만들기 — 문장부호 옵션 적용 (punctuation.py). 문장 끝은 빼기 전의 부호로 판단
+  3. 텍스트 정리 — 소리 태그·추임새·반복어·숫자 표기·찾아 바꾸기·비속어 (textclean.py, 3-2단계)
+  4. 낱말 만들기 — 문장부호 옵션 적용 (punctuation.py). 문장 끝은 빼기 전의 부호로 판단
      (Premiere용이면 여기서 앞부분을 잘라 내고 시간을 당김 — cut_tokens)
-  4. 반드시 끊는 곳 — 말이 오래 끊긴 곳, (문장 단위 분리를 켜면) 문장 끝. 최소 표시 시간만큼 보여 줄 수 없는
+  5. 반드시 끊는 곳 — 말이 오래 끊긴 곳, (문장 단위 분리를 켜면) 문장 끝. 최소 표시 시간만큼 보여 줄 수 없는
      짧은 문장은 다음 문장과 합침
-  5. 자막 하나 분량으로 나누기 — 글자 수·줄 수(숏폼이면 N단어 또는 N×4자)·최대 표시 시간 안에서,
+  6. 자막 하나 분량으로 나누기 — 글자 수·줄 수(숏폼이면 N단어 또는 N×4자)·최대 표시 시간 안에서,
      자막 수를 가장 적게 + 길이를 비슷하게(숏폼은 보지 않음) + 끊기 좋은 자리 (linebreak.py)
-  6. 줄바꿈 — 같은 방법으로 줄을 나눔 (줄 길이 균형을 끄면 윗줄부터 채움)
-  7. 시간 정리 — 여분, 최소·최대 표시 시간, 읽기 속도, 이어 붙이기, 프레임 맞춤, 최소 간격 (timing.py)
+  7. 줄바꿈 — 같은 방법으로 줄을 나눔 (줄 길이 균형을 끄면 윗줄부터 채움)
+  8. 시간 정리 — 여분, 최소·최대 표시 시간, 읽기 속도, 이어 붙이기, 프레임 맞춤, 최소 간격 (timing.py)
 옵션과 기본값은 options.py.
 """
 
@@ -22,6 +23,8 @@ from dataclasses import dataclass
 from clipcaption.engine import linebreak
 from clipcaption.engine.options import CueOptions
 from clipcaption.engine.punctuation import ends_sentence, is_punctuation_only, remove_marks
+from clipcaption.engine.textclean import clean_words, is_syllable_char
+from clipcaption.engine.textlists import TextLists
 from clipcaption.engine.transcript import Segment, Transcript, Word
 
 __all__ = ["Cue", "CueOptions", "build_cues", "default_max_chars", "timed_words", "fix_stretched_words", "wrap_lines"]
@@ -109,21 +112,10 @@ def timed_words(segment: Segment, joiner: str = " ") -> list[Word]:
 MIN_WORD_LIMIT = 1.0  # 아무리 짧은 단어라도 이 정도는 허용 (감탄사를 길게 끄는 경우)
 
 
-def _is_syllable_char(char: str) -> bool:
-    """글자 하나가 한 음절쯤 되는 문자 (한글·한자·가나)"""
-    code = ord(char)
-    return (
-        0xAC00 <= code <= 0xD7A3  # 한글 음절
-        or 0x3040 <= code <= 0x30FF  # 히라가나·가타카나
-        or 0x4E00 <= code <= 0x9FFF  # 한자
-        or 0x3400 <= code <= 0x4DBF
-    )
-
-
 def max_word_duration(text: str) -> float:
     """이 단어를 말하는 데 걸릴 수 있는 넉넉한 최대 시간(초): 0.8초 + 음절 문자 0.4초씩, 알파벳 등 0.1초씩.
     (보통 말하기는 한국어 초당 5~7음절이라 이보다 훨씬 짧다. 감탄사를 길게 끄는 경우까지 넉넉히 둔 값)"""
-    spoken = sum(0.4 if _is_syllable_char(c) else 0.1 for c in text if c.isalnum())
+    spoken = sum(0.4 if is_syllable_char(c) else 0.1 for c in text if c.isalnum())
     return max(MIN_WORD_LIMIT, 0.8 + spoken)
 
 
@@ -163,12 +155,14 @@ class Token:
     sentence_end: bool = False
 
 
-def make_tokens(transcript: Transcript, options: CueOptions, joiner: str) -> list[Token]:
+def make_tokens(transcript: Transcript, options: CueOptions, joiner: str, lists: TextLists | None = None) -> list[Token]:
     marks = options.removed_marks
+    lists = lists if lists is not None else TextLists()
     segments = sorted(transcript.segments, key=lambda s: (s.start is None, s.start or 0.0))
     tokens: list[Token] = []
     for index, segment in enumerate(segments):
-        for word in fix_stretched_words(timed_words(segment, joiner), transcript.speech):
+        words = fix_stretched_words(timed_words(segment, joiner), transcript.speech)
+        for word in clean_words(words, options, lists, transcript.language, joiner):
             raw = word.text.strip()
             if not raw:
                 continue
@@ -300,9 +294,11 @@ def wrap_lines(
     return "\n".join(lines)
 
 
-def build_cues(transcript: Transcript, options: CueOptions = CueOptions(), cut_front: float = 0.0) -> list[Cue]:
+def build_cues(transcript: Transcript, options: CueOptions = CueOptions(), cut_front: float = 0.0,
+               lists: TextLists | None = None) -> list[Cue]:
     """인식 결과 → 자막 블록. cut_front 초를 주면 앞부분을 잘라 낸 시간 기준으로 만든다 (Premiere용:
-    transcript.keyframe_offset). 자르기는 여분·프레임 맞춤 같은 시간 처리 전에 해서 Premiere 타임라인 기준으로 맞춘다."""
+    transcript.keyframe_offset). 자르기는 여분·프레임 맞춤 같은 시간 처리 전에 해서 Premiere 타임라인 기준으로 맞춘다.
+    lists: 텍스트 정리 목록 (추임새·비속어·찾아 바꾸기 — 저장한 것은 textlists.load_text_lists()). 없으면 기본 목록."""
     from clipcaption.engine.timing import apply_timing  # timing.py 가 이 파일의 Cue 를 쓰므로 여기서 불러온다
 
     joiner = "" if transcript.joins_without_spaces else " "
@@ -314,7 +310,7 @@ def build_cues(transcript: Transcript, options: CueOptions = CueOptions(), cut_f
         max_duration=options.max_duration,
     )
     cues: list[Cue] = []
-    tokens = make_tokens(transcript, options, joiner)
+    tokens = make_tokens(transcript, options, joiner, lists)
     if cut_front > 0:
         tokens = cut_tokens(tokens, cut_front)
     for run in split_runs(tokens, options):

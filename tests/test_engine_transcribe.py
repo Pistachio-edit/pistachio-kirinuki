@@ -367,3 +367,64 @@ def test_transcript_removes_broken_characters():
     ]}
     seg = Transcript.from_worker_output(data).segments[0]
     assert seg.text == "뭐뭐" and seg.words[0].text == "뭐뭐"
+
+
+# ── 3-2단계: 고급 옵션 (음성 감지 민감도, 인식 힌트). 정확도는 늘 가장 정확한 설정 ──
+
+
+def test_recognition_options_reach_worker_request():
+    from clipcaption.engine.options import RecognitionOptions
+
+    assert tr.recognition_job(RecognitionOptions()) == {"vad_onset": 0.5, "vad_offset": 0.363, "initial_prompt": None}
+    job = tr.recognition_job(RecognitionOptions(speech_sensitivity="high", hint="공포 게임"))
+    assert job == {"vad_onset": 0.35, "vad_offset": 0.25, "initial_prompt": "공포 게임"}
+
+
+def test_worker_reads_recognition_settings():
+    worker = load_worker("whisperx")
+    # 값이 없으면 2단계부터 쓰던 기본값
+    assert worker.asr_settings({}) == {"vad_options": {"vad_onset": 0.5, "vad_offset": 0.363}, "initial_prompt": None}
+    settings = worker.asr_settings({"vad_onset": 0.35, "vad_offset": 0.25, "initial_prompt": " 힌트 "})
+    assert settings == {"vad_options": {"vad_onset": 0.35, "vad_offset": 0.25}, "initial_prompt": "힌트"}
+
+
+def test_worker_always_uses_most_accurate_setting_and_passes_hint(monkeypatch):
+    """정확도/속도는 고를 수 없다: Whisper 는 늘 후보 5개를 비교한다 (2026-12-09 사용자 결정)"""
+    import types
+
+    worker = load_worker("whisperx")
+    FakeBatched.calls = []
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(BatchedInferencePipeline=FakeBatched))
+
+    class FakeModel:
+        model = "whisper"
+
+    chunks = [{"start": 0.0, "end": 5.0}]
+    assert worker.BEAM_SIZE == 5
+    worker.transcribe_chunks(FakeModel(), "audio", chunks, "ko", 8, initial_prompt="공포 게임")
+    assert FakeBatched.calls[0]["beam_size"] == 5 and FakeBatched.calls[0]["initial_prompt"] == "공포 게임"
+    FakeBatched.calls = []
+    worker.transcribe_chunks(FakeModel(), "audio", chunks, "ko", 8)
+    assert FakeBatched.calls[0]["beam_size"] == 5 and FakeBatched.calls[0]["initial_prompt"] is None
+    # 요청에 예전 값(beam_size)이 들어 있어도 쓰지 않는다
+    assert "beam_size" not in worker.asr_settings({"beam_size": 1})
+
+
+@needs_ffmpeg
+def test_transcribe_sends_recognition_options_and_records_them(fake_engine, tmp_path, data_dir, monkeypatch):
+    from clipcaption.engine.options import RecognitionOptions
+
+    seen = {}
+    real_run_worker = tr.run_worker
+
+    def spy(env, job, job_dir, on_event=None):
+        seen.update(job)
+        return real_run_worker(env, job, job_dir, on_event)
+
+    monkeypatch.setattr(tr, "run_worker", spy)
+    wav = make_tone_wav(tmp_path / "a.wav", 2.0)
+    recognition = RecognitionOptions(speech_sensitivity="low", hint="게임")
+    transcript = tr.transcribe(tr.TranscribeRequest(media=wav, recognition=recognition))
+    assert (seen["vad_onset"], seen["vad_offset"], seen["initial_prompt"]) == (0.65, 0.5, "게임")
+    assert "beam_size" not in seen  # 정확도는 고르지 않는다 (작업 프로세스가 늘 가장 정확한 설정)
+    assert transcript.info["recognition"] == recognition.to_dict()  # 어떤 옵션으로 받아 적었는지 남긴다

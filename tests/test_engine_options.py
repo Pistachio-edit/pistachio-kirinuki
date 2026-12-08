@@ -93,3 +93,70 @@ def test_from_dict_ignores_unknown_names_and_keeps_defaults():
 def test_from_dict_rejects_non_dict():
     with pytest.raises(OptionError):
         CueOptions.from_dict(["max_lines", 1])
+
+
+# ── 3-2단계: 텍스트 정리·고급 옵션 ──
+
+
+def test_text_cleanup_defaults_change_nothing():
+    """기본값은 2단계 결과와 같게: 텍스트 정리는 모두 꺼짐 (찾아 바꾸기 목록은 켜져 있지만 처음엔 비어 있음)"""
+    o = CueOptions()
+    assert not o.remove_fillers and not o.remove_repeats
+    assert (o.profanity, o.numbers, o.sound_tags) == ("off", "keep", "keep")
+    assert o.apply_replacements
+
+
+@pytest.mark.parametrize("field, value", [
+    ("profanity", "hide"), ("numbers", "roman"), ("sound_tags", "maybe"), ("remove_fillers", "yes"),
+])
+def test_text_cleanup_bad_values(field, value):
+    with pytest.raises(OptionError):
+        CueOptions(**{field: value})
+
+
+def test_recognition_defaults_are_accuracy_first():
+    from clipcaption.engine.options import RecognitionOptions
+
+    o = RecognitionOptions()
+    assert (o.speech_sensitivity, o.hint) == ("normal", "")
+    assert o.vad_thresholds == (0.5, 0.363)  # WhisperX 기본값
+    # 정확도/속도는 고를 수 없다: 늘 가장 정확한 설정 (2026-12-09 사용자 결정 — '빠르게'·'균형' 없음)
+    assert "accuracy" not in o.to_dict() and not hasattr(o, "beam_size")
+    with pytest.raises(TypeError):
+        RecognitionOptions(accuracy="balanced")
+    assert RecognitionOptions(speech_sensitivity="high").vad_thresholds[0] < 0.5 < RecognitionOptions(
+        speech_sensitivity="low").vad_thresholds[0]
+
+
+def test_recognition_hint_is_cleaned_and_limited():
+    from clipcaption.engine.options import MAX_HINT_CHARS, RecognitionOptions
+
+    assert RecognitionOptions(hint="  마인크래프트\n방송\t크리퍼  ").hint == "마인크래프트 방송 크리퍼"
+    with pytest.raises(OptionError, match="200자"):
+        RecognitionOptions(hint="가" * (MAX_HINT_CHARS + 1))
+    with pytest.raises(OptionError):
+        RecognitionOptions(speech_sensitivity="max")
+
+
+def test_recognition_dict_round_trip():
+    from clipcaption.engine.options import RecognitionOptions
+
+    o = RecognitionOptions(speech_sensitivity="low", hint="게임")
+    assert RecognitionOptions.from_dict({**o.to_dict(), "unknown": 1}) == o
+    # 예전에 저장한 '정확도/속도' 값은 무시한다 (옵션을 없앤 뒤에도 그 프리셋을 읽을 수 있게)
+    assert RecognitionOptions.from_dict({"accuracy": "balanced", "hint": "게임"}) == RecognitionOptions(hint="게임")
+
+
+def test_changed_fields_and_descriptions():
+    from clipcaption.engine.options import OPTION_LABELS, changed_fields, describe_value
+
+    assert changed_fields(CueOptions(chain=True, profanity="mask"), CueOptions()) == ["profanity", "chain"]
+    assert describe_value("profanity", "mask") == "***로 가리기"
+    assert describe_value("chain", True) == "켜기"
+    assert describe_value("max_chars_per_line", None) == "언어별 기본값"
+    assert describe_value("lead_in_ms", 200) == "200"
+    # 모든 옵션에 화면 이름이 있다 (GUI 9단계·명령줄에서 쓴다)
+    from dataclasses import fields
+
+    from clipcaption.engine.options import RecognitionOptions
+    assert {f.name for f in fields(CueOptions)} | {f.name for f in fields(RecognitionOptions)} <= set(OPTION_LABELS)

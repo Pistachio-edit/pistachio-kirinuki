@@ -117,7 +117,7 @@ class Transcript:
             )
             for s in data.get("segments", [])
         ]
-        info = {k: data[k] for k in ("device", "versions", "align_error") if data.get(k) is not None}
+        info = {k: data[k] for k in ("device", "versions", "align_error", "settings") if data.get(k) is not None}
         speech = [(float(a), float(b)) for a, b in data.get("speech", [])]
         return cls(
             language=data.get("language"), segments=segments, engine=data.get("engine", ""),

@@ -215,7 +215,7 @@ def test_transcribe_checks_options_before_running_ai(tmp_path, monkeypatch, caps
     media.write_bytes(b"")
     called = []
     monkeypatch.setattr(cli, "transcribe", lambda *a, **k: called.append(1))
-    assert cli.main(["transcribe", str(media), "--max-chars", "0"]) == 2
+    assert cli.main(["transcribe", str(media), "--max-chars", "101"]) == 2
     assert not called
 
 
@@ -307,3 +307,167 @@ def test_transcript_keeps_keyframe_offset():
     assert Transcript.from_dict(json.loads(json.dumps(transcript.to_dict()))).keyframe_offset == 1.183
     assert transcript.shifted(5.0).keyframe_offset == 1.183  # 파일 전체에 대한 값이라 구간 처리와 무관
     assert Transcript.from_dict({"segments": []}).keyframe_offset is None
+
+
+# ── 3-2단계: 텍스트 정리·프리셋·목록·고급 옵션 ──
+
+
+def test_text_cleanup_flags():
+    options = options_for(["--fillers", "--repeats", "--profanity", "mask", "--no-replacements",
+                           "--numbers", "digits", "--sound-tags", "remove"])
+    assert options == CueOptions(remove_fillers=True, remove_repeats=True, profanity="mask", apply_replacements=False,
+                                 numbers="digits", sound_tags="remove")
+
+
+def test_zero_or_off_turns_options_off():
+    base = CueOptions(shortform_words=2, max_cps=15, max_chars_per_line=20, fps="60")
+    args = cli.build_parser().parse_args(["rebuild", "x.json", "--shortform", "0", "--max-cps", "0",
+                                          "--max-chars", "0", "--fps", "off"])
+    assert cli.cue_options_from_args(args, base) == CueOptions()
+
+
+def test_flags_override_preset_and_can_turn_things_off():
+    base = CueOptions(chain=True, remove_fillers=True, keep_period=False, lead_in_ms=200)
+    args = cli.build_parser().parse_args(["rebuild", "x.json", "--no-chain", "--lead-in", "100"])
+    assert cli.cue_options_from_args(args, base) == CueOptions(remove_fillers=True, keep_period=False, lead_in_ms=100)
+    args = cli.build_parser().parse_args(["rebuild", "x.json", "--remove-punctuation", ""])
+    assert cli.cue_options_from_args(args, base).keep_period  # "" = 모두 넣기
+
+
+def test_rebuild_with_preset(tmp_path, capsys):
+    source = saved_transcript(tmp_path)
+    assert cli.main(["rebuild", str(source), "--preset", "인터뷰·대화", "-o", str(tmp_path / "a.srt")]) == 0
+    # 인터뷰·대화: 추임새 제거 — "어," 가 빠진다
+    assert (tmp_path / "a.srt").read_text(encoding="utf-8") == "1\n00:00:01,200 --> 00:00:02,200\n그래? 가자!\n"
+    assert cli.main(["rebuild", str(source), "--preset", "인터뷰·대화", "--no-fillers", "-o", str(tmp_path / "b.srt")]) == 0
+    assert "어, 그래?" in (tmp_path / "b.srt").read_text(encoding="utf-8")
+
+
+def test_unknown_preset_is_friendly(tmp_path, capsys):
+    source = saved_transcript(tmp_path)
+    assert cli.main(["rebuild", str(source), "--preset", "없는", "프리셋"]) == 1
+    assert "'없는 프리셋' 프리셋이 없습니다" in capsys.readouterr().err
+
+
+def test_preset_commands(tmp_path, capsys):
+    assert cli.main(["presets"]) == 0
+    assert "게임 방송  (기본)" in capsys.readouterr().out
+    assert cli.main(["preset", "show", "게임", "방송"]) == 0
+    out = capsys.readouterr().out
+    assert "뒤 여분(ms): 300" in out and "이어 붙이기: 켜기" in out and "앞 여분" not in out
+    assert cli.main(["preset", "save", "내", "게임", "--from", "게임", "방송", "--fillers", "--fps", "60",
+                     "--sensitivity", "low", "--hint", "공포 게임"]) == 0
+    assert "저장했습니다" in capsys.readouterr().err
+    assert cli.main(["preset", "save", "내", "게임", "--from", "게임", "방송"]) == 0
+    assert "바꿨습니다" in capsys.readouterr().err
+    assert cli.main(["preset", "save", "게임", "방송"]) == 1
+    assert "기본 프리셋 이름" in capsys.readouterr().err
+    assert cli.main(["preset", "delete", "내", "게임"]) == 0
+    assert cli.main(["preset", "delete", "내", "게임"]) == 1
+
+
+def test_saved_preset_keeps_recognition_options(tmp_path, monkeypatch):
+    from clipcaption.engine import presets
+
+    assert cli.main(["preset", "save", "공포", "--sensitivity", "high", "--hint", "공포 게임", "--repeats"]) == 0
+    saved = presets.get_preset("공포")
+    assert (saved.recognition.speech_sensitivity, saved.recognition.hint) == ("high", "공포 게임")
+    assert saved.cues == CueOptions(remove_repeats=True)
+
+    media = tmp_path / "a.mp4"
+    media.write_bytes(b"")
+    seen = {}
+
+    def fake_transcribe(request, on_event=None):
+        seen["request"] = request
+        return Transcript("ko", [Segment(1.0, 2.0, "그 그 그래서", [Word("그", 1.0, 1.2), Word("그", 1.3, 1.5),
+                                                                  Word("그래서", 1.6, 2.0)])], aligned=True)
+
+    monkeypatch.setattr(cli, "transcribe", fake_transcribe)
+    assert cli.main(["transcribe", str(media), "--preset", "공포", "--sensitivity", "normal"]) == 0
+    recognition = seen["request"].recognition
+    assert (recognition.speech_sensitivity, recognition.hint) == ("normal", "공포 게임")  # 준 옵션만 덮어씀
+    assert "그래서" in (tmp_path / "a.srt").read_text(encoding="utf-8").splitlines()[2]
+
+
+def test_rebuild_tells_that_recognition_options_are_not_used(tmp_path, capsys):
+    source = saved_transcript(tmp_path)
+    assert cli.main(["preset", "save", "힌트", "--hint", "게임"]) == 0
+    assert cli.main(["rebuild", str(source), "--preset", "힌트"]) == 0
+    assert "rebuild 에는 쓰이지 않습니다" in capsys.readouterr().err
+
+
+def test_bad_hint_is_friendly(tmp_path, capsys):
+    media = tmp_path / "a.mp4"
+    media.write_bytes(b"")
+    assert cli.main(["transcribe", str(media), "--hint", "가" * 201]) == 2
+    assert "200자" in capsys.readouterr().err
+
+
+def test_lists_commands(tmp_path, capsys):
+    from clipcaption.engine import textlists
+
+    assert cli.main(["lists"]) == 0
+    out = capsys.readouterr().out
+    assert "찾아 바꾸기 (0개" in out and "추임새 [ko]" in out
+    assert cli.main(["lists", "replace", "--add", "유튭", "유튜브", "--add", "겜", "게임"]) == 0
+    assert cli.main(["lists", "replace", "--move", "겜", "1"]) == 0
+    assert capsys.readouterr().out.strip().endswith("replace: 겜 → 게임, 유튭 → 유튜브")
+    for bad in ("첫째", "0"):  # 순서는 1 이상의 숫자
+        assert cli.main(["lists", "replace", "--move", "겜", bad]) == 2
+        assert "1 이상의 숫자" in capsys.readouterr().err
+    export = tmp_path / "rules.txt"
+    assert cli.main(["lists", "replace", "--export", str(export), "--remove", "겜"]) == 0
+    assert export.read_text(encoding="utf-8") == "유튭 → 유튜브\n"
+    assert cli.main(["lists", "replace", "--reset"]) == 0
+    assert cli.main(["lists", "replace", "--import", str(export)]) == 0
+    assert [r.find for r in textlists.load_text_lists().replacements] == ["유튭"]
+
+    assert cli.main(["lists", "fillers", "ko", "--add", "막", "--remove", "아"]) == 0
+    fillers = textlists.load_text_lists().fillers_for("ko")
+    assert "막" in fillers and "아" not in fillers
+    assert cli.main(["lists", "fillers", "ko", "--reset"]) == 0
+    assert textlists.load_text_lists().fillers_for("ko") == list(textlists.DEFAULT_FILLERS["ko"])
+    assert cli.main(["lists", "fillers"]) == 2  # 언어를 적어야 한다
+
+    assert cli.main(["lists", "profanity", "--add", "빡", "--remove", "wtf"]) == 0
+    profanity = textlists.load_text_lists().profanity
+    assert "빡" in profanity and "wtf" not in profanity
+    assert cli.main(["lists", "profanity-exceptions", "--add", "빡치다"]) == 0
+    assert "빡치다" in textlists.load_text_lists().profanity_exceptions
+    assert cli.main(["lists", "profanity", "--reset"]) == 0
+    assert textlists.load_text_lists().profanity == list(textlists.DEFAULT_PROFANITY)
+
+
+def test_rebuild_notes_cleanup_that_does_not_apply_to_language(tmp_path, capsys):
+    source = saved_transcript(tmp_path)
+    assert cli.main(["rebuild", str(source), "--numbers", "digits", "--repeats", "-o", str(tmp_path / "a.srt")]) == 0
+    assert "참고" not in capsys.readouterr().err  # 한국어: 둘 다 쓰임
+    data = json.loads(source.read_text(encoding="utf-8"))
+    source.write_text(json.dumps({**data, "language": "ja"}, ensure_ascii=False), encoding="utf-8")
+    assert cli.main(["rebuild", str(source), "--numbers", "digits", "--repeats", "-o", str(tmp_path / "b.srt")]) == 0
+    err = capsys.readouterr().err
+    assert "숫자 표기는 한국어 자막에만" in err and "반복어 제거는 띄어쓰기가 없는 언어" in err
+
+
+def test_rebuild_uses_saved_lists(tmp_path):
+    source = saved_transcript(tmp_path)
+    assert cli.main(["lists", "replace", "--add", "가자", "출발"]) == 0
+    assert cli.main(["rebuild", str(source), "-o", str(tmp_path / "a.srt")]) == 0
+    assert "출발!" in (tmp_path / "a.srt").read_text(encoding="utf-8")
+    assert cli.main(["rebuild", str(source), "--no-replacements", "-o", str(tmp_path / "b.srt")]) == 0
+    assert "가자!" in (tmp_path / "b.srt").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("level", ["fast", "balanced", "accurate"])
+def test_accuracy_option_is_not_offered(tmp_path, level):
+    """정확도/속도는 고를 수 없다 — 늘 가장 정확한 설정 (2026-12-09 사용자 결정)"""
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["transcribe", str(tmp_path / "a.mp4"), "--accuracy", level])
+
+
+def test_transcribe_help_has_no_accuracy_option(capsys):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["transcribe", "--help"])
+    help_text = capsys.readouterr().out
+    assert "--sensitivity" in help_text and "--accuracy" not in help_text and "정확도" not in help_text
