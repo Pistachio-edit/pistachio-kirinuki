@@ -92,6 +92,66 @@ def probe(media: Path) -> MediaInfo | None:
     return MediaInfo(duration=duration, has_audio=any(s.get("codec_type") == "audio" for s in streams))
 
 
+KEYFRAME_SEARCH_SECONDS = 60  # 첫 키프레임은 앞 1분 안에서 찾는다 (보통 2~10초마다 하나)
+
+
+def _ffprobe_json(ffprobe: Path, media: Path, *args: str) -> dict | None:
+    result = subprocess.run(
+        [str(ffprobe), "-v", "error", *args, "-of", "json", str(media)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        stdin=subprocess.DEVNULL, creationflags=hidden_window_flags(),
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _seconds(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def keyframe_offset(media: Path) -> float | None:
+    """Premiere 가 이 파일의 앞부분을 얼마나 잘라 내는지 (초, 소리 시작 기준).
+
+    영상은 가끔 넣는 '완전한 장면(키프레임)'부터 그릴 수 있다. 방송 녹화를 중간에서 자른 파일은 첫 키프레임이
+    0초가 아닐 수 있는데, Premiere 는 그 앞부분을 소리까지 버리고 첫 키프레임을 0초로 삼는다 (SPEC.md 4.3).
+    영상이 키프레임으로 시작하거나 영상이 없는 파일(소리만, 앨범 표지 그림만 있는 음악)은 0.
+    ffprobe 가 없거나 앞 1분 안에 키프레임이 없으면 None (모름).
+    """
+    ffprobe = find_tool("ffprobe")
+    if ffprobe is None:
+        return None
+    info = _ffprobe_json(ffprobe, media, "-show_entries", "stream=codec_type,start_time:stream_disposition=attached_pic")
+    if info is None:
+        return None
+    streams = info.get("streams") or []
+    has_video = any(
+        s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic") for s in streams
+    )
+    if not has_video:
+        return 0.0
+    audio_start = next((_seconds(s.get("start_time")) for s in streams if s.get("codec_type") == "audio"), None)
+    # V = 진짜 영상 (앨범 표지 그림 제외). 패킷 표시만 읽으므로 영상을 풀지 않아 빠르다
+    packets = _ffprobe_json(ffprobe, media, "-select_streams", "V:0", "-show_entries", "packet=pts_time,flags",
+                            "-read_intervals", f"%+{KEYFRAME_SEARCH_SECONDS}")
+    if packets is None:
+        return None
+    for index, packet in enumerate(packets.get("packets") or []):
+        time = _seconds(packet.get("pts_time"))
+        if "K" in str(packet.get("flags") or "") and time is not None:
+            if index == 0:
+                return 0.0  # 키프레임으로 시작하는 보통 파일: 잘리는 부분이 없다
+            return max(0.0, round(time - (audio_start or 0.0), 3))
+    return None
+
+
 def extract_audio(media: Path, wav_out: Path, start: float | None = None, end: float | None = None) -> Path:
     """media 의 첫 번째 소리를 16kHz 모노 WAV 로 저장한다. start·end(초)를 주면 그 구간만."""
     media = Path(media)

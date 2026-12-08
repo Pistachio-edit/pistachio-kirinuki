@@ -8,6 +8,8 @@
         [--start 1:30 --end 2:00] [--json 인식결과.json] [자막 옵션…]
     uv run clipcaption-engine rebuild 인식결과.json      # AI 를 다시 돌리지 않고 자막 옵션만 바꿔 다시 만들기
         [-o 저장할.srt] [자막 옵션…]
+transcribe·rebuild 에 --premiere 를 붙이면 Premiere용 (영상이 키프레임으로 시작하지 않아 Premiere가 앞부분을
+잘라 내는 파일이면 자막도 그만큼 당김, SPEC.md 4.3).
 자막 옵션은 --help 로 볼 수 있다 (SPEC.md 4.1, 기본값은 engine/options.py).
 """
 
@@ -158,7 +160,7 @@ def cmd_transcribe(args) -> int:
 
     if args.json:
         Path(args.json).write_text(json.dumps(transcript.to_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
-    cues = build_cues(transcript, options)
+    cues = build_cues(transcript, options, cut_front=premiere_cut(transcript, args.premiere))
     output = Path(args.output).expanduser() if args.output else default_output_path(media, ".srt")
     write_srt(cues, output)
     print(f"[{printer._elapsed()}] 완료: 자막 {len(cues)}개 → {output}", file=sys.stderr)
@@ -176,11 +178,29 @@ def cmd_rebuild(args) -> int:
     except (ValueError, TypeError, AttributeError) as error:
         print(f"인식 결과 파일을 읽지 못했습니다: {error}", file=sys.stderr)
         return 1
-    cues = build_cues(transcript, options)
+    cues = build_cues(transcript, options, cut_front=premiere_cut(transcript, args.premiere))
     output = Path(args.output).expanduser() if args.output else default_output_path(source, ".srt")
     write_srt(cues, output)
     print(f"완료: 자막 {len(cues)}개 → {output}", file=sys.stderr)
     return 0
+
+
+def premiere_cut(transcript: Transcript, premiere: bool) -> float:
+    """Premiere용이면 당길 초 (SPEC.md 4.3: 키프레임으로 시작하지 않는 영상). 아니면 0 — 필요하면 알려 준다."""
+    offset = transcript.keyframe_offset
+    if not premiere:
+        if offset:
+            print(f"참고: 이 영상은 첫 키프레임이 {offset:.3f}초에 있어서 Premiere에서는 그 앞부분이 잘리고 "
+                  f"모든 것이 {offset:.3f}초 일찍 나옵니다. Premiere에 올릴 자막은 --premiere 를 붙여 만드세요.",
+                  file=sys.stderr)
+        return 0.0
+    if offset is None:
+        print("참고: 이 인식 결과에는 영상의 키프레임 정보가 없어서 Premiere용으로 당기지 못했습니다. "
+              "영상 파일로 다시 받아 적으면 들어갑니다.", file=sys.stderr)
+        return 0.0
+    if offset:
+        print(f"Premiere용: Premiere가 영상 앞 {offset:.3f}초를 잘라 내므로 자막을 그만큼 당깁니다.", file=sys.stderr)
+    return offset
 
 
 # ── 자막 옵션 (transcribe·rebuild 공통) ──
@@ -196,7 +216,7 @@ def add_cue_option_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--no-natural-breaks", action="store_true", help="자연스러운 줄바꿈 끄기 (길이만 보고 나눔)")
     group.add_argument("--no-balance", action="store_true", help="줄 길이 균형 끄기 (윗줄부터 채움)")
     group.add_argument("--no-sentence-split", action="store_true", help="문장 단위 분리 끄기 (짧은 문장을 한 자막에 모음)")
-    group.add_argument("--shortform", type=int, default=None, metavar="N", help="숏폼 모드: 자막 하나에 N단어(1~3), 한 줄")
+    group.add_argument("--shortform", type=int, default=None, metavar="N", help="숏폼 모드: 자막 하나에 N단어(1~3) 또는 띄어쓰기 뺀 N×4자 이하, 한 줄")
     group.add_argument("--pause-split", type=float, default=d.pause_split, metavar="초",
                        help=f"말이 이 초 이상 끊기면 새 자막 (기본 {d.pause_split})")
     group.add_argument("--lead-in", type=int, default=d.lead_in_ms, metavar="ms", help="앞 여분: 말보다 먼저 나타남 (기본 0)")
@@ -211,6 +231,8 @@ def add_cue_option_arguments(parser: argparse.ArgumentParser) -> None:
                        help=f"최소 표시 시간 (기본 {d.min_duration})")
     group.add_argument("--max-duration", type=float, default=d.max_duration, metavar="초",
                        help=f"최대 표시 시간 (기본 {d.max_duration})")
+    parser.add_argument("--premiere", action="store_true",
+                        help="Premiere용: 영상이 키프레임으로 시작하지 않아 Premiere가 앞부분을 잘라 내면 자막도 그만큼 당김")
 
 
 def cue_options_from_args(args) -> CueOptions:

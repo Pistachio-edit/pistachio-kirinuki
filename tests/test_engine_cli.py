@@ -186,7 +186,8 @@ def test_rebuild_writes_srt_with_options(tmp_path, capsys):
     source = saved_transcript(tmp_path)
     assert cli.main(["rebuild", str(source)]) == 0
     first = (tmp_path / "인식 결과.srt").read_text(encoding="utf-8")
-    assert first == "1\n00:00:01,000 --> 00:00:01,700\n어, 그래?\n\n2\n00:00:01,700 --> 00:00:02,700\n가자!\n"
+    # "어, 그래?" 는 다음 문장이 1초 안에 시작해서 최소 표시 시간만큼 보여 줄 수 없으므로 합친다
+    assert first == "1\n00:00:01,000 --> 00:00:02,200\n어, 그래? 가자!\n"
 
     assert cli.main(["rebuild", str(source), "--remove-punctuation", ",?!", "--no-sentence-split"]) == 0
     second = (tmp_path / "인식 결과 (2).srt").read_text(encoding="utf-8")  # 앞 파일은 그대로 두고 번호를 붙임
@@ -245,3 +246,64 @@ def test_transcript_from_dict_reads_stage2_json():
 def test_transcript_from_newer_format_is_refused():
     with pytest.raises(ValueError, match="업데이트"):
         Transcript.from_dict({"format": 99, "segments": []})
+
+
+# ── Premiere용 (영상이 키프레임으로 시작하지 않는 파일, SPEC.md 4.3) ──
+
+
+def keyframe_transcript(offset):
+    words = [Word("어", 0.3, 0.6), Word("안녕하세요", 2.0, 2.6), Word("여러분", 2.7, 3.2)]
+    segments = [Segment(0.3, 0.6, "어", words[:1]), Segment(2.0, 3.2, "안녕하세요 여러분", words[1:])]
+    return Transcript("ko", segments, keyframe_offset=offset)
+
+
+def test_transcribe_premiere_pulls_subtitles_forward(tmp_path, monkeypatch, capsys):
+    media = tmp_path / "방송.mp4"
+    media.write_bytes(b"")
+    monkeypatch.setattr(cli, "transcribe", lambda request, on_event=None: keyframe_transcript(1.183))
+    assert cli.main(["transcribe", str(media), "--premiere", "--min-duration", "0"]) == 0
+    srt = (tmp_path / "방송.srt").read_text(encoding="utf-8")
+    assert srt == "1\n00:00:00,817 --> 00:00:02,017\n안녕하세요 여러분\n"  # 잘린 부분의 "어" 는 버림
+    assert "1.183초를 잘라 내므로" in capsys.readouterr().err
+
+
+def test_without_premiere_flag_user_is_told(tmp_path, monkeypatch, capsys):
+    media = tmp_path / "방송.mp4"
+    media.write_bytes(b"")
+    monkeypatch.setattr(cli, "transcribe", lambda request, on_event=None: keyframe_transcript(1.183))
+    assert cli.main(["transcribe", str(media), "--min-duration", "0"]) == 0
+    assert (tmp_path / "방송.srt").read_text(encoding="utf-8").startswith("1\n00:00:00,300 --> 00:00:00,600\n어\n")
+    assert "--premiere" in capsys.readouterr().err
+
+
+def test_normal_video_gets_no_notice(tmp_path, monkeypatch, capsys):
+    media = tmp_path / "방송.mp4"
+    media.write_bytes(b"")
+    monkeypatch.setattr(cli, "transcribe", lambda request, on_event=None: keyframe_transcript(0.0))
+    assert cli.main(["transcribe", str(media)]) == 0
+    assert cli.main(["transcribe", str(media), "--premiere", "-o", str(tmp_path / "p.srt")]) == 0
+    assert "키프레임" not in capsys.readouterr().err
+    assert (tmp_path / "p.srt").read_text(encoding="utf-8") == (tmp_path / "방송.srt").read_text(encoding="utf-8")
+
+
+def test_rebuild_premiere_uses_saved_keyframe(tmp_path, capsys):
+    saved = tmp_path / "raw.json"
+    saved.write_text(json.dumps(keyframe_transcript(1.0).to_dict()), encoding="utf-8")
+    assert cli.main(["rebuild", str(saved), "--premiere", "--min-duration", "0", "-o", str(tmp_path / "p.srt")]) == 0
+    assert (tmp_path / "p.srt").read_text(encoding="utf-8").startswith("1\n00:00:01,000 --> 00:00:02,200\n")
+
+
+def test_rebuild_premiere_without_keyframe_info_is_explained(tmp_path, capsys):
+    """2단계에서 저장한 인식 결과에는 키프레임 정보가 없다 → 당기지 않고 알려 준다"""
+    saved = tmp_path / "raw.json"
+    saved.write_text(json.dumps(keyframe_transcript(None).to_dict()), encoding="utf-8")
+    assert cli.main(["rebuild", str(saved), "--premiere", "--min-duration", "0", "-o", str(tmp_path / "p.srt")]) == 0
+    assert (tmp_path / "p.srt").read_text(encoding="utf-8").startswith("1\n00:00:00,300 --> 00:00:00,600\n")
+    assert "키프레임 정보가 없어서" in capsys.readouterr().err
+
+
+def test_transcript_keeps_keyframe_offset():
+    transcript = keyframe_transcript(1.183)
+    assert Transcript.from_dict(json.loads(json.dumps(transcript.to_dict()))).keyframe_offset == 1.183
+    assert transcript.shifted(5.0).keyframe_offset == 1.183  # 파일 전체에 대한 값이라 구간 처리와 무관
+    assert Transcript.from_dict({"segments": []}).keyframe_offset is None

@@ -72,7 +72,7 @@ class CueOptions:
     natural_breaks: bool = True  # 끊기 좋은 자리를 골라 줄을 바꾼다 (linebreak.py)
     balance_lines: bool = True  # 두 줄 이상이면 줄 길이를 비슷하게 (끄면 윗줄부터 채움)
     sentence_split: bool = True  # 한 자막에 한 문장만
-    shortform_words: int | None = None  # 숏폼 모드: 자막 하나에 N단어(1~3), 한 줄. None = 꺼짐
+    shortform_words: int | None = None  # 숏폼 모드: 자막 하나에 N단어(1~3) 또는 N×4자 이하, 한 줄. None = 꺼짐
     pause_split: float = 1.0  # 말 사이가 이 초 이상 비면 새 자막
 
     # ── 타이밍 ──

@@ -104,3 +104,71 @@ def test_broken_file_is_reported(tmp_path):
     broken.write_bytes(os.urandom(2048))
     with pytest.raises(audio.AudioError):
         audio.extract_audio(broken, tmp_path / "out.wav")
+
+
+# ── 첫 키프레임 (Premiere 가 앞부분을 잘라 내는 파일, SPEC.md 4.3) ──
+
+
+def make_ts_video(path, seconds=4):
+    """1초마다 키프레임이 있는 영상+소리 (MPEG-TS: 중간을 잘라도 재생되는 형식)"""
+    subprocess.run(
+        [str(audio.find_tool("ffmpeg")), "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "color=c=gray:s=64x64:r=30", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+         "-t", str(seconds), "-c:v", "mpeg4", "-g", "30", "-bf", "0", "-c:a", "aac", "-f", "mpegts", str(path)],
+        check=True, stdin=subprocess.DEVNULL,
+    )
+    return path
+
+
+@needs_ffmpeg
+def test_keyframe_offset_zero_for_normal_video(tmp_path):
+    assert audio.keyframe_offset(make_ts_video(tmp_path / "보통.ts")) == 0.0
+
+
+@needs_ffmpeg
+def test_keyframe_offset_for_video_cut_in_the_middle(tmp_path):
+    """방송 녹화를 중간에서 자른 것처럼 키프레임 사이에서 시작하는 파일"""
+    data = make_ts_video(tmp_path / "전체.ts").read_bytes()
+    packets = len(data) // 188  # MPEG-TS 는 188바이트 조각이라 조각 경계에서 자르면 그대로 재생된다
+    cut = tmp_path / "중간부터.ts"
+    cut.write_bytes(data[(packets * 3 // 8) * 188:])
+    offset = audio.keyframe_offset(cut)
+    assert offset is not None and 0.0 < offset < 1.1  # 다음 키프레임까지 (1초 간격)
+
+
+def test_keyframe_offset_zero_for_sound_only(tmp_path):
+    if audio.find_tool("ffprobe") is None:
+        pytest.skip("ffprobe 가 없는 컴퓨터")
+    assert audio.keyframe_offset(make_tone_wav(tmp_path / "a.wav", 1.0)) == 0.0
+
+
+def test_keyframe_offset_unknown_without_ffprobe(tmp_path, monkeypatch):
+    monkeypatch.setattr(audio, "find_tool", lambda name: None)
+    assert audio.keyframe_offset(tmp_path / "a.mp4") is None
+
+
+def fake_ffprobe(monkeypatch, streams, packets):
+    def run(ffprobe, media, *args):
+        return {"packets": packets} if "-select_streams" in args else {"streams": streams}
+
+    monkeypatch.setattr(audio, "find_tool", lambda name: "ffprobe")
+    monkeypatch.setattr(audio, "_ffprobe_json", run)
+
+
+def test_keyframe_offset_measured_from_sound_start(monkeypatch, tmp_path):
+    fake_ffprobe(monkeypatch,
+                 [{"codec_type": "video", "start_time": "10.0"}, {"codec_type": "audio", "start_time": "10.2"}],
+                 [{"pts_time": "10.0", "flags": "__"}, {"pts_time": "11.383", "flags": "K_"}])
+    assert audio.keyframe_offset(tmp_path / "a.mp4") == 1.183
+
+
+def test_keyframe_offset_ignores_album_art(monkeypatch, tmp_path):
+    fake_ffprobe(monkeypatch,
+                 [{"codec_type": "audio", "start_time": "0"}, {"codec_type": "video", "disposition": {"attached_pic": 1}}],
+                 [])
+    assert audio.keyframe_offset(tmp_path / "a.m4a") == 0.0
+
+
+def test_keyframe_offset_unknown_when_no_keyframe_found(monkeypatch, tmp_path):
+    fake_ffprobe(monkeypatch, [{"codec_type": "video", "start_time": "0"}], [{"pts_time": "0.0", "flags": "__"}])
+    assert audio.keyframe_offset(tmp_path / "a.mp4") is None

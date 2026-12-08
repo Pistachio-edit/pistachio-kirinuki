@@ -113,7 +113,8 @@ def test_sentence_split_on_off():
     t = game_transcript()
     on = texts(build_cues(t))
     off = texts(build_cues(t, CueOptions(sentence_split=False)))
-    assert "지린다 지린다 여기 뭘까?" in on and "우와" in on  # 문장마다 따로
+    assert "지린다 지린다 여기 뭘까?" in on  # 문장마다 따로
+    assert "우와 진짜? 대박!" in on  # 1초도 보여 줄 수 없는 짧은 문장들은 합친다
     assert len(off) < len(on)  # 말이 이어지는 짧은 문장들은 한 자막에
     assert any("뭘까?" in text and "우와" in text for text in off)
 
@@ -135,14 +136,16 @@ def test_shortform_words_per_cue(n):
     t, words = long_sentence()
     cues = build_cues(t, CueOptions(shortform_words=n, max_lines=2, max_chars_per_line=40))
     assert all("\n" not in c.text for c in cues)  # 한 줄
-    assert all(len(c.text.split()) <= n for c in cues)
+    # N단어 이하이거나, 띄어쓰기를 뺀 글자가 N×4자 이하 (짧은 낱말 여러 개는 한 단어처럼)
+    assert all(len(c.text.split()) <= n or len(c.text.replace(" ", "")) <= n * 4 for c in cues)
     assert " ".join(c.text for c in cues).split() == words
-    assert len(cues) == -(-len(words) // n)  # 자막 수는 가장 적게
+    assert len(cues) <= -(-len(words) // n)  # 단어 수로만 셀 때보다 많지 않다
 
 
 def test_shortform_natural_breaks_follow_punctuation():
     t = Transcript("ko", [seg([("어,", 0.0, 0.1), ("안", 0.15, 0.2), ("되겠다", 0.25, 0.6)])])
-    assert texts(build_cues(t, CueOptions(shortform_words=2, min_duration=0))) == ["어,", "안 되겠다"]
+    assert texts(build_cues(t, CueOptions(shortform_words=1, min_duration=0))) == ["어,", "안 되겠다"]
+    assert texts(build_cues(t, CueOptions(shortform_words=2, min_duration=0))) == ["어, 안 되겠다"]  # 5자 ≤ 8자
 
 
 def test_shortform_language_without_spaces_uses_characters():
@@ -202,3 +205,52 @@ def test_english_natural_break_with_long_lines():
     assert texts(build_cues(t, CueOptions(natural_breaks=False))) == [
         "I think the first boss is in the\nbasement, so let's be careful."
     ]
+
+
+# ── Premiere용: 앞부분 잘라 내기 (SPEC.md 4.3) ──
+
+
+def test_cut_front_pulls_cues_and_drops_the_cut_part():
+    t = game_transcript()
+    cues = build_cues(t, CueOptions(min_duration=0), cut_front=1.0)
+    base = build_cues(t, CueOptions(min_duration=0))
+    assert "어, 안 되겠다" not in texts(cues)  # 0.32~0.59초: Premiere 에서 잘린 부분
+    assert texts(cues) == texts(base)[1:]
+    assert [c.start for c in cues] == pytest.approx([c.start - 1.0 for c in base[1:]])
+
+
+def test_cut_front_word_crossing_the_cut_starts_at_zero():
+    t = Transcript("ko", [seg([("어어어", 0.8, 1.5), ("가자", 1.6, 2.0)])])
+    cues = build_cues(t, CueOptions(min_duration=0, lead_in_ms=500), cut_front=1.0)
+    assert texts(cues) == ["어어어 가자"] and cues[0].start == 0.0  # 여분을 줘도 0초보다 앞으로 가지 않음
+
+
+def test_cut_front_frames_follow_premiere_timeline():
+    """프레임 맞춤은 자른 뒤에 한다 — Premiere 타임라인의 프레임과 맞아야 하므로"""
+    t = game_transcript()
+    cues = build_cues(t, CueOptions(fps="60"), cut_front=1.183)
+    assert all(abs(c.start * 60 - round(c.start * 60)) < 0.06 for c in cues)
+    assert all(abs(c.end * 60 - round(c.end * 60)) < 0.06 for c in cues)
+
+
+# ── 숏폼: 짧은 낱말은 한 단어처럼, 자막 수는 가장 적게 (2026-12-09 사용자 확인: 너무 자잘하고 어색함) ──
+
+
+def shortform(words, n=2):
+    t = Transcript("ko", [seg([(w, i * 0.2, i * 0.2 + 0.18) for i, w in enumerate(words)])])
+    return texts(build_cues(t, CueOptions(shortform_words=n, min_duration=0)))
+
+
+def test_shortform_short_words_stay_together():
+    assert shortform(["이거", "좀", "보자"]) == ["이거 좀 보자"]
+    assert shortform(["시체인", "것", "같아"]) == ["시체인 것 같아"]
+
+
+def test_shortform_splits_at_natural_place():
+    assert shortform(["우유를", "좋아하는", "것", "같아"]) == ["우유를", "좋아하는 것 같아"]
+    assert shortform(["거기서", "봤던", "건데", "꿈에서", "봤던", "건데", "이거"]) == [
+        "거기서 봤던 건데", "꿈에서 봤던 건데", "이거"]
+
+
+def test_shortform_long_words_still_follow_word_count():
+    assert shortform(["외계인들이", "소들을", "납치한다는"]) == ["외계인들이", "소들을 납치한다는"]

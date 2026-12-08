@@ -1,8 +1,9 @@
 """자막 시간 정리 (SPEC.md 4.1 '타이밍', 처리 순서는 '3-1단계에서 정한 기본값과 동작').
 
 처리 순서:
-  1. 앞/뒤 여분 — 앞뒤 자막과 겹치면 빈 시간을 나눠 가짐, 0초보다 앞으로 가지 않음
-  2. 최소 표시 시간(끝을 늘림) · 읽기 속도(끝을 늘리고, 모자라면 시작을 당김)
+  1. 최소 표시 시간(끝을 늘림) · 읽기 속도(끝을 늘리고, 모자라면 시작을 당김)
+  2. 앞/뒤 여분 — 1 위에 더한다 (0초보다 앞으로 가지 않음, 최대 표시 시간을 넘지 않음). 앞 여분이 먼저:
+     다음 자막이 앞 여분만큼 일찍 나오면 앞 자막은 그때 사라진다. 앞 자막의 말하는 동안은 빼앗지 않는다.
   3. 이어 붙이기 — 간격이 기준 이하면 끝을 다음 자막 시작(− 최소 간격)까지
   4. 최대 표시 시간
   5. 프레임 맞춤 — 가장 가까운 프레임으로
@@ -35,21 +36,35 @@ def reading_speed(cue: Cue) -> float:
     return visible_chars(cue.text) / duration if duration > 0 else math.inf
 
 
-def _add_lead(cues: list[Cue], lead_in: float, lead_out: float, gap: float) -> None:
+def _add_lead(cues: list[Cue], speech: list[tuple[float, float]], lead_in: float, lead_out: float, gap: float,
+              max_duration: float) -> None:
+    """앞/뒤 여분 (최소 표시 시간을 채운 뒤에 더한다). speech = 각 자막의 말 시작·끝.
+
+    앞 여분이 먼저다: 다음 자막이 앞 여분만큼 일찍 나오면 앞 자막은 그때 사라진다 (남는 시간·뒤 여분을 내줌).
+    단 앞 자막의 말하는 동안은 빼앗지 않는다 — 그 경우 다음 자막은 앞 자막의 말이 끝날 때까지만 당겨진다.
+    """
     if lead_in <= 0 and lead_out <= 0:
         return
-    starts = [c.start for c in cues]
-    ends = [c.end for c in cues]
-    for k, cue in enumerate(cues):
-        cue.start = max(0.0, starts[k] - lead_in)
-        cue.end = ends[k] + lead_out
+    starts: list[float] = []
+    ends: list[float] = []
+    for cue, (said_start, _) in zip(cues, speech):
+        early = max(0.0, min(cue.start, said_start - lead_in))  # 0초보다 앞으로 가지 않음
+        late = cue.end + lead_out
+        over = (late - early) - max(max_duration, cue.end - cue.start)  # 최대 표시 시간을 넘으면 여분을 줄인다
+        if over > 0:
+            extra = (cue.start - early) + (late - cue.end)
+            keep = max(0.0, 1 - over / extra) if extra > 0 else 0.0
+            early = cue.start - (cue.start - early) * keep
+            late = cue.end + (late - cue.end) * keep
+        starts.append(early)
+        ends.append(late)
     for k in range(len(cues) - 1):
-        free = starts[k + 1] - ends[k]
-        if free >= lead_out + lead_in + gap:
-            continue
-        scale = max(0.0, free - gap) / (lead_out + lead_in)
-        cues[k].end = max(ends[k], ends[k] + lead_out * scale)
-        cues[k + 1].start = max(0.0, min(starts[k + 1], starts[k + 1] - lead_in * scale))
+        said_end = speech[k][1]
+        # 다음 자막의 앞 여분은 앞 자막의 말이 끝난 뒤로만 (원래 시작보다 늦어지지는 않음)
+        starts[k + 1] = min(cues[k + 1].start, max(starts[k + 1], said_end + gap))
+        ends[k] = min(ends[k], max(starts[k + 1] - gap, said_end))
+    for cue, start, end in zip(cues, starts, ends):
+        cue.start, cue.end = start, max(end, start)
 
 
 def _extend(cues: list[Cue], options: CueOptions, gap: float) -> None:
@@ -111,8 +126,9 @@ def apply_timing(cues: list[Cue], options: CueOptions = CueOptions()) -> list[Cu
     if not cues:
         return []
     gap = options.min_gap
-    _add_lead(cues, options.lead_in_ms / 1000, options.lead_out_ms / 1000, gap)
+    speech = [(c.start, c.end) for c in cues]  # 말하는 시간 (여분이 빼앗지 못함)
     _extend(cues, options, gap)
+    _add_lead(cues, speech, options.lead_in_ms / 1000, options.lead_out_ms / 1000, gap, options.max_duration)
     if options.chain:
         _chain(cues, options, gap)
     _limit_duration(cues, options.max_duration)

@@ -53,6 +53,9 @@ class Transcript:
     info: dict = field(default_factory=dict)  # 장치, 버전 등 참고 정보
     # 음성 구간 감지(VAD)가 찾은 '말소리가 있는 구간' [(시작, 끝), …] — 시간 순서, 겹침 없음. 모르면 빈 목록
     speech: list[tuple[float, float]] = field(default_factory=list)
+    # 첫 영상 키프레임 시각(초) — Premiere 는 여기를 0초로 삼고 앞부분을 버린다 (SPEC.md 4.3).
+    # 영상이 없으면 0, 모르면 None (2단계에서 저장한 결과 등). build_cues(cut_front=…) 로 Premiere용 자막을 만든다
+    keyframe_offset: float | None = None
 
     @property
     def joins_without_spaces(self) -> bool:
@@ -72,7 +75,8 @@ class Transcript:
             for s in self.segments
         ]
         speech = [(add(a), add(b)) for a, b in self.speech]
-        return Transcript(self.language, segments, self.engine, self.model, self.aligned, dict(self.info), speech)
+        return Transcript(self.language, segments, self.engine, self.model, self.aligned, dict(self.info), speech,
+                          self.keyframe_offset)
 
     # ── 저장·불러오기: 인식 결과를 저장해 두면 AI 를 다시 돌리지 않고 옵션만 바꿔 자막을 다시 만든다 ──
 
@@ -98,6 +102,7 @@ class Transcript:
             language=data.get("language"), segments=segments, engine=data.get("engine", ""),
             model=data.get("model", ""), aligned=bool(data.get("aligned")), info=dict(data.get("info") or {}),
             speech=[(float(a), float(b)) for a, b in data.get("speech", [])],
+            keyframe_offset=None if data.get("keyframe_offset") is None else float(data["keyframe_offset"]),
         )
 
     @classmethod

@@ -4,9 +4,11 @@
   1. 단어 시간 채우기 — 정렬에 실패한 단어(숫자 등)에 앞뒤 시간을 나눠 줌
   2. 늘어진 단어 고치기 — AI 가 비정상적으로 길게 늘여 놓은 단어를 말소리 구간에 맞춰 줄임 (2단계)
   3. 낱말 만들기 — 문장부호 옵션 적용 (punctuation.py). 문장 끝은 빼기 전의 부호로 판단
-  4. 반드시 끊는 곳 — 말이 오래 끊긴 곳, (문장 단위 분리를 켜면) 문장 끝
-  5. 자막 하나 분량으로 나누기 — 글자 수·줄 수(숏폼이면 단어 수)·최대 표시 시간 안에서,
-     자막 수를 가장 적게 + 길이를 비슷하게 + 끊기 좋은 자리 (linebreak.py)
+     (Premiere용이면 여기서 앞부분을 잘라 내고 시간을 당김 — cut_tokens)
+  4. 반드시 끊는 곳 — 말이 오래 끊긴 곳, (문장 단위 분리를 켜면) 문장 끝. 최소 표시 시간만큼 보여 줄 수 없는
+     짧은 문장은 다음 문장과 합침
+  5. 자막 하나 분량으로 나누기 — 글자 수·줄 수(숏폼이면 N단어 또는 N×4자)·최대 표시 시간 안에서,
+     자막 수를 가장 적게 + 길이를 비슷하게(숏폼은 보지 않음) + 끊기 좋은 자리 (linebreak.py)
   6. 줄바꿈 — 같은 방법으로 줄을 나눔 (줄 길이 균형을 끄면 윗줄부터 채움)
   7. 시간 정리 — 여분, 최소·최대 표시 시간, 읽기 속도, 이어 붙이기, 프레임 맞춤, 최소 간격 (timing.py)
 옵션과 기본값은 options.py.
@@ -14,6 +16,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 
 from clipcaption.engine import linebreak
@@ -143,7 +146,8 @@ def fix_stretched_words(words: list[Word], speech: list[tuple[float, float]]) ->
 
 # ── 낱말 만들기 ───────────────────────────────────────────────────
 
-# 숏폼 모드에서 띄어쓰기가 없는 언어(일본어·중국어 등)는 1단어를 이 글자 수로 친다
+# 숏폼 모드: 자막 하나에 N단어 이하, 또는 띄어쓰기를 뺀 글자가 N×이 값 이하 (짧은 낱말 여러 개는 한 단어처럼 친다:
+# 2단어면 8자 — '이거 좀 보자', '시체인 것 같아'). 띄어쓰기가 없는 언어(일본어·중국어 등)는 글자 수로만 (SPEC.md 4.1)
 SHORTFORM_CHARS_PER_WORD = 4
 
 
@@ -185,19 +189,39 @@ def make_tokens(transcript: Transcript, options: CueOptions, joiner: str) -> lis
     return tokens
 
 
+def cut_tokens(tokens: list[Token], seconds: float) -> list[Token]:
+    """앞 seconds 초를 잘라 낸다: 그 안에서 끝나는 낱말은 버리고, 나머지는 그만큼 당긴다 (0초보다 앞으로 가지 않음).
+    Premiere 가 영상 앞부분을 버리는 파일에 맞춘 'Premiere용' 자막에 쓴다 (SPEC.md 4.3)."""
+    kept = []
+    for token in tokens:
+        if token.end <= seconds:
+            continue
+        token.start = round(max(0.0, token.start - seconds), 3)
+        token.end = round(token.end - seconds, 3)
+        kept.append(token)
+    return kept
+
+
 def _gap(left: Token, right: Token) -> float:
     return max(0.0, right.start - left.end)
 
 
 def split_runs(tokens: list[Token], options: CueOptions) -> list[list[Token]]:
-    """반드시 끊는 곳에서 나눈다: 말이 pause_split 초 이상 끊긴 곳, (문장 단위 분리) 문장 끝"""
+    """반드시 끊는 곳에서 나눈다: 말이 pause_split 초 이상 끊긴 곳, (문장 단위 분리) 문장 끝.
+
+    문장 끝이라도 그 덩어리를 최소 표시 시간만큼 보여 줄 수 없으면(다음 말이 덩어리 시작부터 최소 표시 시간 안에
+    시작) 끊지 않고 다음 문장과 합친다 — '헉! / 시험체?' 처럼 잠깐 보였다 사라지는 자막이 생기지 않게 (SPEC.md 4.1).
+    합친 덩어리가 자막 하나에 다 들어가지 않으면 split_run 이 다시 나눈다 (문장 끝을 먼저 고름)."""
     runs: list[list[Token]] = []
     for token in tokens:
         if runs:
-            prev = runs[-1][-1]
-            hard = token.start - prev.end >= options.pause_split or (options.sentence_split and prev.sentence_end)
-            if not hard:
-                runs[-1].append(token)
+            run = runs[-1]
+            prev = run[-1]
+            pause = token.start - prev.end >= options.pause_split
+            sentence = (options.sentence_split and prev.sentence_end
+                        and token.start - run[0].start >= options.min_duration)
+            if not (pause or sentence):
+                run.append(token)
                 continue
         runs.append([token])
     return runs
@@ -233,12 +257,16 @@ class Layout:
 def split_run(run: list[Token], layout: Layout, costs: list[float] | None) -> list[list[Token]]:
     """끊김 없는 말 한 덩어리를 자막 하나 분량씩 나눈다."""
     if layout.shortform_words:
-        if layout.joiner:
-            lengths, limit, joiner_len = [1] * len(run), layout.shortform_words, 0
-        else:
-            lengths = [len(t.text) for t in run]
-            limit, joiner_len = layout.shortform_words * SHORTFORM_CHARS_PER_WORD, 0
-        line_check = None
+        words, chars = layout.shortform_words, layout.shortform_words * SHORTFORM_CHARS_PER_WORD
+        lengths = [len(t.text.replace(" ", "")) for t in run]
+        prefix = [0]
+        for length in lengths:
+            prefix.append(prefix[-1] + length)
+        # 길이 균형은 보지 않는다 (한 단어짜리 자막도 괜찮다): 끝없는 한도 + 아래 조건으로만 나눈다
+        limit, joiner_len = sys.maxsize, 0
+
+        def line_check(a: int, b: int) -> bool:
+            return (bool(layout.joiner) and b - a <= words) or prefix[b] - prefix[a] <= chars
     else:
         lengths = [len(t.text) for t in run]
         joiner_len = layout.joiner_len
@@ -250,9 +278,10 @@ def split_run(run: list[Token], layout: Layout, costs: list[float] | None) -> li
     def allowed(a: int, b: int) -> bool:
         if run[b - 1].end - run[a].start > layout.max_duration:
             return False
-        return line_check is None or line_check(a, b)
+        return line_check(a, b)
 
-    breaks = linebreak.best_breaks(lengths, limit, joiner_len, costs, balance=True, allowed=allowed)
+    balance = not layout.shortform_words
+    breaks = linebreak.best_breaks(lengths, limit, joiner_len, costs, balance=balance, allowed=allowed)
     bounds = breaks + [len(run)]
     return [run[bounds[k]:bounds[k + 1]] for k in range(len(breaks))]
 
@@ -271,7 +300,9 @@ def wrap_lines(
     return "\n".join(lines)
 
 
-def build_cues(transcript: Transcript, options: CueOptions = CueOptions()) -> list[Cue]:
+def build_cues(transcript: Transcript, options: CueOptions = CueOptions(), cut_front: float = 0.0) -> list[Cue]:
+    """인식 결과 → 자막 블록. cut_front 초를 주면 앞부분을 잘라 낸 시간 기준으로 만든다 (Premiere용:
+    transcript.keyframe_offset). 자르기는 여분·프레임 맞춤 같은 시간 처리 전에 해서 Premiere 타임라인 기준으로 맞춘다."""
     from clipcaption.engine.timing import apply_timing  # timing.py 가 이 파일의 Cue 를 쓰므로 여기서 불러온다
 
     joiner = "" if transcript.joins_without_spaces else " "
@@ -283,7 +314,10 @@ def build_cues(transcript: Transcript, options: CueOptions = CueOptions()) -> li
         max_duration=options.max_duration,
     )
     cues: list[Cue] = []
-    for run in split_runs(make_tokens(transcript, options, joiner), options):
+    tokens = make_tokens(transcript, options, joiner)
+    if cut_front > 0:
+        tokens = cut_tokens(tokens, cut_front)
+    for run in split_runs(tokens, options):
         costs = break_costs(run, transcript.language, transcript.joins_without_spaces) if options.natural_breaks else None
         position = 0
         for chunk in split_run(run, layout, costs):

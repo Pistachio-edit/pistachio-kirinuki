@@ -85,6 +85,8 @@ KO_CONJUNCTIONS = frozenset({
 })
 # 연결 어미 — 이 낱말 뒤에서 끊으면 좋다 (하고 | 나서)
 _KO_CONNECTIVE_ENDINGS = ("고", "서", "며", "면", "데", "지만", "니까", "는데", "면서", "거나", "든지", "도록", "려고")
+# "서" 로 끝나도 장소 조사(꿈에서, 거기서)는 이어 주는 말이 아니다
+_KO_PLACE_PARTICLES = ("에서", "기서")
 
 
 def _has_hangul(text: str) -> bool:
@@ -104,11 +106,14 @@ def _korean_cost(left: str, right: str) -> float:
             cost += SLIGHTLY_BAD
         if lb in KO_DEPENDENT_BARE and rb.startswith(_KO_DEPENDENT_PREDICATES):
             cost += BAD
+        if len(lb) >= 2 and lb.endswith("던"):  # '-던' 은 뒤의 말을 꾸민다 (봤던 | 게임, 하던 | 거)
+            cost += SLIGHTLY_BAD
         if lb in KO_CONJUNCTIONS:
             cost += SLIGHTLY_BAD
         if rb in KO_AUXILIARIES and lb.endswith(_KO_AUX_LEFT_ENDINGS):
             cost += SLIGHTLY_BAD
-        elif len(lb) >= 2 and lb not in KO_CONJUNCTIONS and lb.endswith(_KO_CONNECTIVE_ENDINGS):
+        elif (len(lb) >= 2 and lb not in KO_CONJUNCTIONS and lb.endswith(_KO_CONNECTIVE_ENDINGS)
+              and not lb.endswith(_KO_PLACE_PARTICLES)):
             cost += SLIGHTLY_GOOD
         if rb not in _KO_NOT_LIGHT_VERB and lb not in KO_MODIFIERS:
             if rb.startswith(_KO_LIGHT_VERB_DOE):

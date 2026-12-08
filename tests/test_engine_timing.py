@@ -52,11 +52,10 @@ def test_lead_never_before_zero():
     assert run([(0.1, 1.0)], lead_in_ms=500, **NO_MIN) == [(0.0, 1.0)]
 
 
-def test_lead_shares_small_gap_without_overlap():
-    """두 자막 사이가 0.25초뿐이면 뒤 여분 0.3 + 앞 여분 0.2 를 비율대로 나눈다 (0.15 + 0.1)"""
+def test_lead_in_comes_first_in_small_gap():
+    """두 자막 사이가 0.25초뿐이면 뒤 자막이 앞 여분(0.2초)만큼 먼저 나오고, 앞 자막은 그때 사라진다"""
     result = run([(1.0, 2.0), (2.25, 3.0)], lead_in_ms=200, lead_out_ms=300, **NO_MIN)
-    assert result[0][1] == pytest.approx(2.15)
-    assert result[1][0] == pytest.approx(2.15)
+    assert result == [(0.8, 2.05), (2.05, 3.3)]
 
 
 def test_lead_keeps_min_gap():
@@ -211,3 +210,58 @@ def test_everything_together_stays_ordered():
         assert cue.end - cue.start <= 6 + 1 / float(fps)
     for prev, nxt in zip(cues, cues[1:]):
         assert round(nxt.start * fps) - round(prev.end * fps) >= 2
+
+
+# ── 여분: 최소 표시 시간을 먼저 채우고, 앞 여분이 먼저 (2026-12-09 사용자 확인 두 번) ──
+
+
+def test_own_lead_in_does_not_make_cue_end_earlier():
+    """앞 여분만큼 일찍 나와도 최소 표시 시간은 말 기준이라 일찍 사라지지 않는다 (처음 만든 방식의 문제)"""
+    assert run([(5.0, 5.3)], lead_in_ms=200) == [(4.8, 6.0)]
+
+
+def test_lead_in_takes_previous_spare_time():
+    """앞 자막의 남는 시간(최소 표시 시간을 채우는 부분)보다 다음 자막의 앞 여분이 먼저다"""
+    assert run([(0.0, 0.3), (1.2, 2.0)]) == [(0.0, 1.0), (1.2, 2.2)]
+    assert run([(0.0, 0.3), (1.2, 2.0)], lead_in_ms=500) == [(0.0, 0.7), (0.7, 2.2)]
+
+
+def test_lead_in_never_takes_previous_speech():
+    """앞 자막을 말하는 동안은 빼앗지 않는다: 다음 자막은 앞 말이 끝날 때까지만 당겨진다"""
+    assert run([(0.0, 1.0), (1.1, 2.0)], lead_in_ms=500, **NO_MIN) == [(0.0, 1.0), (1.0, 2.0)]
+
+
+def test_lead_out_adds_after_min_duration():
+    assert run([(0.0, 0.3)], lead_out_ms=300) == [(0.0, 1.3)]  # 1초(최소) + 뒤 여분 0.3초
+    assert run([(5.0, 5.3)], lead_in_ms=200, lead_out_ms=300) == [(4.8, 6.3)]
+
+
+def test_lead_stays_within_max_duration():
+    (start, end), = run([(10.0, 16.9)], lead_in_ms=500, lead_out_ms=500)
+    assert end - start == pytest.approx(7.0) and start <= 10.0 and end >= 16.9
+
+
+@pytest.mark.parametrize("fps", [None, "29.97", "60"])
+def test_padding_only_moves_cues_earlier_or_longer(fps):
+    """여분을 켜면: 모든 자막이 같거나 더 일찍 나온다. 기본보다 일찍 사라지는 건 다음 자막이 나타날 때뿐이고,
+    말하는 동안은 계속 보인다."""
+    import random
+
+    rng = random.Random(7)
+    spec, t = [], 0.0
+    for _ in range(80):
+        t += rng.choice([0.0, 0.05, 0.2, 0.5, 1.5])
+        length = rng.choice([0.1, 0.3, 0.8, 2.0, 5.0])
+        spec.append((round(t, 3), round(t + length, 3)))
+        t += length
+    frame = 1 / float(FRAME_RATES[fps]) if fps else 0.001
+    for extra in [{}, {"max_cps": 10}]:
+        base = run(spec, fps=fps, **extra)  # 여분·이어 붙이기를 끈 결과와 비교한다
+        for lead_in, lead_out, chain in [(200, 300, False), (1000, 0, False), (0, 1000, False), (2000, 2000, False),
+                                         (200, 300, True)]:
+            padded = run(spec, fps=fps, lead_in_ms=lead_in, lead_out_ms=lead_out, chain=chain, **extra)
+            for k, ((bs, be), (ps, pe)) in enumerate(zip(base, padded)):
+                assert ps <= bs + 1e-9
+                if pe < be - 1e-9:
+                    assert k + 1 < len(padded) and padded[k + 1][0] <= pe + 1e-9  # 다음 자막이 나올 때 사라짐
+                    assert pe >= min(spec[k][1], be) - frame - 1e-9  # 말하는 동안은 보임

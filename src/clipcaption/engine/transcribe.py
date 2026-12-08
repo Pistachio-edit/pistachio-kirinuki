@@ -143,4 +143,7 @@ def transcribe(request: TranscribeRequest, on_event: EventCallback | None = None
         shutil.rmtree(job_dir, ignore_errors=True)  # 뽑은 소리 등 임시 파일은 끝나면 지운다
 
     transcript = Transcript.from_worker_output(data)
-    return transcript.shifted(request.start) if request.start else transcript
+    if request.start:
+        transcript = transcript.shifted(request.start)
+    transcript.keyframe_offset = audio.keyframe_offset(media)  # Premiere용 자막에 쓴다 (SPEC.md 4.3)
+    return transcript

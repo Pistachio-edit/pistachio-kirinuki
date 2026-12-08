@@ -167,6 +167,10 @@ def test_short_cue_stays_readable_by_default():
         Segment(5.6, 6.0, "가자", words_from([("가자", 5.6, 6.0)])),
     ])
     cues = build_cues(transcript)
+    # "어" 는 다음 문장이 1초 안에 시작해서 1초를 보여 줄 수 없으므로 "가자" 와 합친다 (SPEC.md 4.1 문장 단위 분리)
+    assert [(c.start, c.end, c.text) for c in cues] == [(1.0, 2.0, "오케이"), (5.0, 6.0, "어 가자")]
+    # 말이 끊겨서(0.4초 ≥ 0.3초) 따로 나뉘면, 다음 자막이 시작할 때까지만 보인다
+    cues = build_cues(transcript, CueOptions(pause_split=0.3))
     assert [(c.start, c.end) for c in cues] == [(1.0, 2.0), (5.0, 5.6), (5.6, 6.6)]
 
 

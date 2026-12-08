@@ -140,3 +140,14 @@ def test_wrap_lines_without_balance():
     top, bottom = wrap_lines(texts, 16, 2, balance=False).split("\n")
     assert len(top) >= len(bottom) and len(top) <= 16
     assert (top, bottom) == ("오늘은 정말 재미있는 게임을", "해볼 거예요")
+
+
+def test_korean_retrospective_modifier_is_slightly_bad():
+    assert break_cost("봤던", "게임", language="ko") > 0
+    assert break_cost("봤던,", "게임", language="ko") <= 0  # 부호로 끝나면 꾸밈말이 아니다
+
+
+def test_korean_place_particle_is_not_connective():
+    """'꿈에서', '거기서' 의 '서' 는 장소 조사 — '해서' 같은 이어 주는 말처럼 좋은 자리로 보지 않는다"""
+    assert break_cost("꿈에서", "봤던", language="ko") == 0
+    assert break_cost("먹어서", "좋아", language="ko") < 0
