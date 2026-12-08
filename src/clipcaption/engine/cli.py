@@ -1,9 +1,9 @@
 """자막 엔진 명령줄 실행 (2단계). 화면(GUI)은 9단계, 로컬 서버는 8단계.
 
     uv run clipcaption-engine status                     # 준비 상태 확인
-    uv run clipcaption-engine install whisperx           # WhisperX 전용 환경 만들기
+    uv run clipcaption-engine install whisperx           # 자막 AI(Whisper + WhisperX) 환경 만들기
     uv run clipcaption-engine transcribe 영상.mp4        # 같은 폴더에 영상.srt 저장
-        [-o 저장할.srt] [--model large-v3] [--language ko]
+        [-o 저장할.srt] [--language ko]
         [--start 1:30 --end 2:00] [--json 인식결과.json]
 """
 
@@ -22,13 +22,13 @@ from clipcaption.engine import audio, envs
 from clipcaption.engine.cues import CueOptions, build_cues
 from clipcaption.engine.export import default_output_path
 from clipcaption.engine.export.srt import write_srt
-from clipcaption.engine.transcribe import DEFAULT_MODEL, MODELS, TranscribeError, TranscribeRequest, transcribe
+from clipcaption.engine.transcribe import TranscribeError, TranscribeRequest, transcribe
 from clipcaption.identity import get_identity
 
 STAGE_TEXT = {
     "extract_audio": "소리 뽑는 중",
     "load_model": "AI 모델 불러오는 중",
-    "download_model": "모델 내려받는 중 (처음 한 번만 — 1GB 이상이라 몇 분 걸릴 수 있습니다)",
+    "download_model": "모델 내려받는 중 (처음 한 번만 — 몇 GB라 몇 분 걸릴 수 있습니다)",
     "detect_speech": "말소리 구간 찾는 중",
     "transcribe": "음성 인식 중",
     "load_align_model": "단어 정렬 모델 불러오는 중",
@@ -127,8 +127,7 @@ def cmd_transcribe(args) -> int:
         print(f"파일을 찾을 수 없습니다: {media}", file=sys.stderr)
         return 1
     request = TranscribeRequest(
-        media=media, engine=args.engine, model=args.model, language=args.language,
-        start=args.start, end=args.end, device=args.device,
+        media=media, language=args.language, start=args.start, end=args.end, device=args.device,
     )
     printer = ProgressPrinter()
     transcript = transcribe(request, on_event=printer)
@@ -156,12 +155,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr = sub.add_parser("transcribe", help="영상·오디오 파일 → SRT 자막")
     p_tr.add_argument("media", help="영상 또는 오디오 파일")
     p_tr.add_argument("-o", "--output", help="저장할 SRT 경로 (기본: 원본과 같은 폴더, 원본이름.srt)")
-    p_tr.add_argument("--engine", default="whisperx", choices=sorted(MODELS))
-    p_tr.add_argument("--model", default=DEFAULT_MODEL, help=f"모델 크기 (기본 {DEFAULT_MODEL}): " + ", ".join(MODELS["whisperx"]))
     p_tr.add_argument("--language", type=parse_language, default=None, help="언어 코드 (ko, en, ja …). 기본: 자동 감지")
     p_tr.add_argument("--start", type=parse_time, help="이 시간부터만 (예: 1:30)")
     p_tr.add_argument("--end", type=parse_time, help="이 시간까지만 (예: 2:00)")
-    p_tr.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    p_tr.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
+                      help="개발·시험용. 기본(auto): 컴퓨터에 맞춰 자동 (SPEC.md 3장)")
     p_tr.add_argument("--max-chars", type=int, default=None, help="줄당 최대 글자 수 (기본: 언어별 값)")
     p_tr.add_argument("--max-lines", type=int, default=2, help="자막 하나의 최대 줄 수 (기본 2)")
     p_tr.add_argument("--json", help="인식 결과(단어별 시간)를 JSON 으로도 저장")

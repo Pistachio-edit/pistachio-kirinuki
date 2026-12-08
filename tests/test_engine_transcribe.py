@@ -4,6 +4,7 @@
 가짜 작업 프로세스로 흐름을 시험한다. 진짜 WhisperX 실행은 test_engine_whisperx_real.py.
 """
 
+import dataclasses
 import json
 import subprocess
 import sys
@@ -65,11 +66,6 @@ def fake_engine(data_dir, tmp_path, monkeypatch):
 # ── 요청 확인 ──
 
 
-def test_rejects_unknown_model(fake_engine, tmp_path):
-    with pytest.raises(tr.TranscribeError, match="모델 크기"):
-        tr.transcribe(tr.TranscribeRequest(media=tmp_path / "a.wav", model="huge"))
-
-
 def test_rejects_when_engine_not_installed(data_dir, tmp_path):
     with pytest.raises(tr.TranscribeError, match="설치되어 있지 않습니다"):
         tr.transcribe(tr.TranscribeRequest(media=tmp_path / "a.wav"))
@@ -77,8 +73,10 @@ def test_rejects_when_engine_not_installed(data_dir, tmp_path):
 
 def test_model_list_matches_spec():
     """SPEC.md 3장: 정확도 우선, 가장 큰 모델 하나만"""
-    assert tr.MODELS["whisperx"] == ["large-v3"]
-    assert tr.DEFAULT_MODEL == "large-v3"
+    assert tr.ENGINE == "whisperx" and tr.MODEL == "large-v3"
+    # 자막 AI·모델을 고르는 옵션이 없다
+    fields = {f.name for f in dataclasses.fields(tr.TranscribeRequest)}
+    assert "model" not in fields and "engine" not in fields
 
 
 def test_worker_uses_full_precision():

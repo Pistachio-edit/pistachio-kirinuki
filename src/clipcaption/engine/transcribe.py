@@ -24,11 +24,10 @@ from clipcaption.engine.transcript import Transcript
 
 WORKERS_DIR = Path(__file__).resolve().parent / "workers"
 
-# 자막 AI별 모델 (SPEC.md 3장: 정확도 우선, 가장 큰 모델 하나만 — 모델 크기 선택 없음)
-MODELS = {
-    "whisperx": ["large-v3"],
-}
-DEFAULT_MODEL = "large-v3"
+# 자막 AI는 Whisper + WhisperX 한 가지, 모델은 large-v3 하나 (SPEC.md 3장: 정확도 우선).
+# 사용자가 자막 AI·모델을 고르는 화면·옵션은 없다.
+ENGINE = "whisperx"
+MODEL = "large-v3"
 
 EventCallback = Callable[[dict], None]
 
@@ -40,8 +39,6 @@ class TranscribeError(RuntimeError):
 @dataclass(frozen=True)
 class TranscribeRequest:
     media: Path
-    engine: str = "whisperx"
-    model: str = DEFAULT_MODEL
     language: str | None = None  # None 이면 자동 감지
     start: float | None = None  # 초. 주면 그 구간만 처리 (Premiere 클립의 in/out 등)
     end: float | None = None
@@ -58,14 +55,9 @@ def worker_command(env: EngineEnv, request_file: Path) -> list[str]:
 
 
 def _validate(request: TranscribeRequest) -> EngineEnv:
-    if request.engine not in MODELS:
-        raise TranscribeError(f"알 수 없는 AI 엔진입니다: {request.engine}")
-    if request.model not in MODELS[request.engine]:
-        choices = ", ".join(MODELS[request.engine])
-        raise TranscribeError(f"모델 크기는 다음 중 하나여야 합니다: {choices}")
-    env = get_env(request.engine)
+    env = get_env(ENGINE)
     if not env.is_installed():
-        raise TranscribeError(f"{request.engine} AI 엔진이 설치되어 있지 않습니다. 먼저 설치하세요.")
+        raise TranscribeError("자막 AI가 설치되어 있지 않습니다. 먼저 설치하세요.")
     return env
 
 
@@ -137,7 +129,7 @@ def transcribe(request: TranscribeRequest, on_event: EventCallback | None = None
         wav = audio.extract_audio(media, job_dir / "audio.wav", request.start, request.end)
         job = {
             "audio": str(wav),
-            "model": request.model,
+            "model": MODEL,
             "language": request.language,
             "models_dir": str(paths.models_dir()),
             "device": request.device,

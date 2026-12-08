@@ -1,4 +1,4 @@
-"""AI 엔진별 가상환경 만들기·확인 (CLAUDE.md 규칙 9: 엔진마다 별도 환경).
+"""자막 AI 가상환경 만들기·확인 (CLAUDE.md 규칙 9: 앱과 별도 환경. 자막 AI는 whisperx 하나).
 
 환경 정의(무엇을 어떤 버전으로 설치할지)는 engine/env_definitions/<엔진>/pyproject.toml + uv.lock 에 있고,
 실제 환경은 사용자 컴퓨터의 저장 폴더 engines/<엔진>/ 에 uv 로 만든다.

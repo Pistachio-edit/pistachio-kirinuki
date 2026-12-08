@@ -62,12 +62,12 @@ def test_transcribe_writes_srt_next_to_media(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(cli, "transcribe", fake_transcribe)
     json_path = tmp_path / "raw.json"
-    code = cli.main(["transcribe", str(media), "--model", "tiny", "--language", "ko",
+    code = cli.main(["transcribe", str(media), "--language", "ko",
                      "--start", "0:01", "--json", str(json_path)])
     assert code == 0
     srt = (tmp_path / "게임 방송.srt").read_text(encoding="utf-8")
     assert srt == "1\n00:00:01,000 --> 00:00:02,200\n안녕하세요 여러분\n"
-    assert seen["request"].model == "tiny" and seen["request"].language == "ko" and seen["request"].start == 1.0
+    assert seen["request"].language == "ko" and seen["request"].start == 1.0
     assert "안녕하세요" in json_path.read_text(encoding="utf-8")
     err = capsys.readouterr().err
     assert "음성 인식 중" in err and "완료: 자막 1개" in err
@@ -111,3 +111,12 @@ def test_every_worker_stage_has_korean_text():
     stages = set(re.findall(r'emit\("stage", stage="(\w+)"\)', source))
     assert stages >= {"load_model", "download_model", "detect_speech", "transcribe", "load_align_model", "align"}
     assert stages <= set(cli.STAGE_TEXT)
+
+
+def test_no_model_or_engine_choice(tmp_path):
+    """SPEC.md 3장: 자막 AI·모델을 고르는 옵션이 없다"""
+    media = tmp_path / "a.mp4"
+    media.write_bytes(b"")
+    for option in (["--model", "large-v3"], ["--engine", "whisperx"]):
+        with pytest.raises(SystemExit):
+            cli.main(["transcribe", str(media), *option])

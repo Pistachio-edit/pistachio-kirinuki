@@ -20,7 +20,6 @@ from clipcaption.engine.cues import build_cues
 from clipcaption.engine.export.srt import cues_to_srt
 from clipcaption.engine.transcribe import TranscribeRequest, transcribe
 
-MODEL = "large-v3"
 HUB = paths.models_dir() / "huggingface" / "hub"
 NEEDED_MODELS = ["models--Systran--faster-whisper-large-v3", "models--kresnik--wav2vec2-large-xlsr-korean"]
 SENTENCE = "안녕하세요 여러분. 오늘은 새로운 게임을 처음부터 같이 해 보겠습니다."
@@ -40,7 +39,7 @@ def test_korean_speech_to_srt(tmp_path, monkeypatch):
     duration = audio.probe(speech).duration
 
     events = []
-    transcript = transcribe(TranscribeRequest(media=speech, model=MODEL, language="ko"), on_event=events.append)
+    transcript = transcribe(TranscribeRequest(media=speech, language="ko"), on_event=events.append)
 
     assert events[-1] == {"event": "done"}
     assert transcript.language == "ko" and transcript.aligned
