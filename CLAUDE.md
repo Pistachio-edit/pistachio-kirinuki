@@ -40,8 +40,8 @@ src/clipcaption/    앱 파이썬 코드 (clipcaption = 이름과 무관한 내�
     cli.py              명령줄 실행 (clipcaption-engine)
     transcribe.py       흐름: ffmpeg 소리 뽑기 → AI 작업 프로세스 → 인식 결과
     audio.py            ffmpeg 찾기·소리 뽑기
-    envs.py             AI 엔진별 가상환경 만들기·확인 (uv)
-    env_definitions/    엔진별 설치 목록 (pyproject.toml + uv.lock, 버전 고정)
+    envs.py             자막 AI 가상환경 만들기·확인 (uv)
+    env_definitions/    자막 AI 설치 목록 (pyproject.toml + uv.lock, 버전 고정)
     workers/            엔진 환경에서 실행되는 AI 작업 프로세스 (앱 코드를 불러오지 않음)
     transcript.py       인식 결과 (엔진 공통 모양)
     cues.py             인식 결과 → 자막 블록 (3-1단계에서 옵션 확장)
@@ -81,9 +81,9 @@ test-media/         사용자 테스트 영상 — git에 올리지 않음
 6. **`test-media/`는 절대 커밋하지 않는다** (`.gitignore`에 등록됨).
 7. **외부 전송 없음.** 사용 기록·통계·오류를 밖으로 보내지 않는다. 인터넷은 SPEC.md 2장 용도에만.
 8. **테스트:** 기능마다 자동 테스트를 함께 만든다. 이전 단계 테스트까지 전부 통과해야 단계 완료. AI 정확도·속도 비교 같은 성능 테스트는 하지 않는다.
-9. **자막 AI(Whisper+WhisperX / Qwen3-ASR)는 각각 별도 가상환경.** 모델은 정확도 우선으로 하나씩만(Whisper large-v3, Qwen3-ASR 1.7B), 실행 방식은 컴퓨터에 맞춰 자동 (SPEC.md 3장). 앱 자체 환경에 torch 같은 AI 라이브러리를 넣지 않는다.
+9. **자막 AI는 Whisper + WhisperX 한 가지, 앱과 별도 가상환경.** 모델은 정확도 우선으로 Whisper large-v3 하나. 자막 AI·모델을 고르는 화면은 없고, 설치할 때 가속 방법을 감지해 자동으로 받는다 (SPEC.md 3장·5장). Qwen3-ASR은 검토 후 넣지 않기로 함. 앱 자체 환경에 torch 같은 AI 라이브러리를 넣지 않는다.
    AI 라이브러리를 새로 넣거나 버전을 올리면 **스스로 통계를 보내는 기능이 있는지 확인하고 끈다** (예: pyannote — SPEC.md 11장).
-10. 엔진 소개 문구에 추천 표시나 "가장 정확" 같은 비교 표현을 쓰지 않는다 (SPEC.md 3장).
+10. 자막 생성 소개 문구는 확인된 사실만 쓰고 "가장 정확" 같은 비교 표현을 쓰지 않는다 (SPEC.md 3장).
 
 ## git
 

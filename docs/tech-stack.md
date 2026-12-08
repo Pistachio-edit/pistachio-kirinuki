@@ -12,7 +12,7 @@ SPEC.md 2장의 "권장 기술 스택"을 그대로 확정했다. 아래 "단계
 | 로그인 창 | **QtWebEngine** (PySide6 포함) | 사이트의 실제 로그인 페이지를 앱 안에서 띄움 |
 | STT 엔진 로컬 서버 | **FastAPI + Uvicorn** (+ websockets) | GUI와 Premiere 플러그인이 같은 API(HTTP/WebSocket)를 씀. 1단계에서 테스트 서버로 연결 확인 |
 | 비밀 정보 저장 | **keyring** | Mac 키체인 / Windows 자격 증명 관리자 |
-| 오디오 처리 | **ffmpeg** (외부 프로그램) | 다운로더와 자막 생성이 함께 씀. 설치 버튼으로 받음 |
+| 오디오 처리 | **ffmpeg** (외부 프로그램) | 다운로더와 자막 생성이 함께 씀. 기능을 설치할 때 함께 받음 |
 | 다운로드 도구 | **yt-dlp**, **streamlink** | 전용 가상환경에 설치 → 공식 최신 버전으로 바로 업데이트 가능. YouTube용 JS 실행 도구(Deno 등)는 10-1단계에서 확인 |
 | Premiere 플러그인 | **JavaScript (UXP)**, manifest v5, Premiere Pro 25.6+ | 별도 빌드 도구 없이 순수 JS. `manifest.json`은 `app-identity.toml`에서 만들어 넣음 |
 | 자동 테스트 | **pytest** (+ 화면 테스트는 9단계에서 pytest-qt) | 개발용: **mini-racer**(플러그인 JS를 V8 엔진으로 실행해 시험), **httpx2**(서버 API 시험) |
@@ -27,13 +27,12 @@ SPEC.md 2장의 "권장 기술 스택"을 그대로 확정했다. 아래 "단계
  ├─ 화면: 다운로더 탭 / 자막 생성 탭 (설치된 기능만)
  ├─ STT 엔진 서버 (FastAPI) ← 따로 실행되는 부속 프로그램, 127.0.0.1에서만 접속
  │    │                       ← Premiere 플러그인도 여기로 요청
- │    └─ AI 작업 프로세스: 엔진별 가상환경에서 실행
- │         ├─ Whisper 환경 (= whisperx: 말소리 찾기·받아 적기·단어 정렬·화자 구분)
- │         └─ Qwen3-ASR 환경
+ │    └─ AI 작업 프로세스: 자막 AI 가상환경에서 실행
+ │         └─ Whisper 환경 (= whisperx: 말소리 찾기·받아 적기·단어 정렬·화자 구분)
  └─ 다운로드 도구 환경 (yt-dlp, streamlink)
 ```
 
-- 앱 자체 환경에는 torch 같은 무거운 AI 라이브러리를 넣지 않는다. AI 엔진 환경은 사용자가 설치 버튼을 누를 때 앱에 들어 있는 uv가 만든다.
+- 앱 자체 환경에는 torch 같은 무거운 AI 라이브러리를 넣지 않는다. 자막 AI 환경은 `자막 생성`을 설치할 때 앱에 들어 있는 uv가 자동으로 만든다 (SPEC.md 5장).
 - 각 AI 엔진 환경의 파이썬 버전은 그 엔진이 잘 도는 버전으로 2·4단계에서 정한다 (uv가 알아서 받음).
 - 엔진 서버를 어떻게 띄우고 끄는지(같은 실행 파일을 엔진 모드로 실행 등)는 8단계에서 확정.
 
@@ -67,12 +66,11 @@ SPEC.md 2장의 "권장 기술 스택"을 그대로 확정했다. 아래 "단계
 | uv | MIT 또는 Apache-2.0 | 없음 |
 | PyInstaller | GPLv2 + 예외 조항 | 만든 실행 파일은 어떤 라이선스로든 배포 가능 |
 | yt-dlp / streamlink | Unlicense / BSD-2 | 없음 |
-| ffmpeg | LGPL 또는 GPL (빌드에 따라) | 우리 코드에 넣지 않고 **설치 버튼으로 따로 받는 별도 프로그램**으로만 실행 → 우리 코드 라이선스에 영향 없음 |
+| ffmpeg | LGPL 또는 GPL (빌드에 따라) | 우리 코드에 넣지 않고 **설치할 때 따로 받는 별도 프로그램**으로만 실행 → 우리 코드 라이선스에 영향 없음 |
 | openai-whisper, faster-whisper, whisper.cpp, mlx-whisper | MIT | 없음 |
 | WhisperX | BSD-2 | 없음 |
 | PyTorch | BSD-3 | 없음 |
 | pyannote (화자분리) | 코드 MIT, 모델은 Hugging Face에서 사용 조건 동의 필요 | 모델은 사용자가 직접 동의하고 받음 (SPEC.md 4.1) |
-| Qwen3-ASR / Qwen3-ForcedAligner | Apache-2.0 | 없음 |
 | Inno Setup | Inno Setup License (무료) | 없음 |
 
 - 언어별 정렬 모델(WhisperX가 쓰는 wav2vec2 등)은 모델마다 라이선스가 다르다 → 4·8단계에서 manifest에 모델을 넣을 때 확인한다.

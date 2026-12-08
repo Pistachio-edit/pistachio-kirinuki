@@ -13,7 +13,7 @@
 설치할 때 쓸 기능만 골라 설치할 수 있습니다.
 
 - **다운로더** — 영상 다운로드, 구간 지정 다운로드, 라이브 녹화, 라이브 방송 정보(해상도·비트레이트) 확인
-- **자막 생성** — Whisper / WhisperX / Qwen3-ASR로 자막 생성, SRT·VTT·XML·iTT·FCPXML 내보내기
+- **자막 생성** — Whisper + WhisperX로 자막 생성 (설치할 때 컴퓨터에 맞춰 자동 설치), SRT·VTT·XML·iTT·FCPXML 내보내기
 - **Premiere 플러그인** — Premiere Pro에서 선택한 클립의 자막을 만들어 타임라인에 바로 올리기 (자막 생성 기능 필요)
 
 ## 지원 환경
