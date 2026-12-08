@@ -1,21 +1,27 @@
-"""인식 결과(단어별 시간) → 자막 블록.
+"""인식 결과(단어별 시간) → 자막 블록 (SPEC.md 4.1).
 
-2단계는 기본 규칙만 둔다:
-  - AI 가 비정상적으로 길게 늘여 놓은 단어는 말소리 구간에 맞춰 줄인다
-  - 문장(구간)이 바뀌거나, 말 사이가 일정 시간 이상 비면 새 자막
-  - 한 자막 = 최대 줄 수 × 줄당 글자 수 이하. 길면 비슷한 길이로 나눈다
-  - 줄바꿈은 단어 사이에서만, 두 줄이면 길이를 비슷하게
-  - 자막끼리 겹치지 않게, 너무 짧게 깜빡이지 않게
-3-1단계에서 이 규칙들을 옵션(글자 수, 줄 수, 여분, 이어 붙이기, 프레임 맞춤 …)으로 넓힌다.
+흐름:
+  1. 단어 시간 채우기 — 정렬에 실패한 단어(숫자 등)에 앞뒤 시간을 나눠 줌
+  2. 늘어진 단어 고치기 — AI 가 비정상적으로 길게 늘여 놓은 단어를 말소리 구간에 맞춰 줄임 (2단계)
+  3. 낱말 만들기 — 문장부호 옵션 적용 (punctuation.py). 문장 끝은 빼기 전의 부호로 판단
+  4. 반드시 끊는 곳 — 말이 오래 끊긴 곳, (문장 단위 분리를 켜면) 문장 끝
+  5. 자막 하나 분량으로 나누기 — 글자 수·줄 수(숏폼이면 단어 수)·최대 표시 시간 안에서,
+     자막 수를 가장 적게 + 길이를 비슷하게 + 끊기 좋은 자리 (linebreak.py)
+  6. 줄바꿈 — 같은 방법으로 줄을 나눔 (줄 길이 균형을 끄면 윗줄부터 채움)
+  7. 시간 정리 — 여분, 최소·최대 표시 시간, 읽기 속도, 이어 붙이기, 프레임 맞춤, 최소 간격 (timing.py)
+옵션과 기본값은 options.py.
 """
 
 from __future__ import annotations
 
-import math
-from collections.abc import Callable
 from dataclasses import dataclass
 
+from clipcaption.engine import linebreak
+from clipcaption.engine.options import CueOptions
+from clipcaption.engine.punctuation import ends_sentence, is_punctuation_only, remove_marks
 from clipcaption.engine.transcript import Segment, Transcript, Word
+
+__all__ = ["Cue", "CueOptions", "build_cues", "default_max_chars", "timed_words", "fix_stretched_words", "wrap_lines"]
 
 # 언어별 기본 줄당 글자 수 (넷플릭스 자막 기준과 비슷한 값). 없는 언어는 DEFAULT_MAX_CHARS.
 DEFAULT_MAX_CHARS_BY_LANGUAGE = {"ko": 16, "ja": 13, "zh": 16, "yue": 16}
@@ -27,16 +33,6 @@ class Cue:
     start: float
     end: float
     text: str  # 줄바꿈은 "\n"
-
-
-@dataclass(frozen=True)
-class CueOptions:
-    max_chars_per_line: int | None = None  # None → 언어별 기본값
-    max_lines: int = 2
-    pause_split: float = 1.0  # 말 사이가 이 초 이상 비면 새 자막
-    # 자막이 최소 이 초는 보이게 (다음 자막과 겹치지 않는 범위에서). 단어 정렬은 단어를 0.2초 안팎으로
-    # 짧게 잡아서, 이게 없으면 짧은 말("오케이")의 자막이 읽기도 전에 사라진다.
-    min_duration: float = 1.0
 
 
 def default_max_chars(language: str | None) -> int:
@@ -145,115 +141,159 @@ def fix_stretched_words(words: list[Word], speech: list[tuple[float, float]]) ->
     return fixed
 
 
-# ── 나누기 ────────────────────────────────────────────────────────
+# ── 낱말 만들기 ───────────────────────────────────────────────────
+
+# 숏폼 모드에서 띄어쓰기가 없는 언어(일본어·중국어 등)는 1단어를 이 글자 수로 친다
+SHORTFORM_CHARS_PER_WORD = 4
 
 
-def _join(texts: list[str], joiner: str) -> str:
-    return joiner.join(texts)
+@dataclass
+class Token:
+    """자막에 들어갈 낱말 하나 (띄어쓰기가 없는 언어는 글자 하나)"""
+
+    text: str  # 화면에 보일 글자 (문장부호 옵션 적용 후)
+    raw: str  # AI 가 낸 원래 글자 (문장 끝·끊을 자리 판단용)
+    start: float
+    end: float
+    segment: int  # 몇 번째 문장(Whisper 가 나눈 구간)인가
+    sentence_end: bool = False
 
 
-def _balanced_breaks(
-    lengths: list[int], limit: int, joiner_len: int, fits: Callable[[int, int], bool] | None = None
-) -> list[int]:
-    """단어 길이 목록을 limit 글자 이하 묶음으로, 묶음 길이가 비슷하도록 나눈다.
-    반환: 각 묶음의 시작 위치 목록. (한 단어가 limit 보다 길면 그 단어 혼자 한 묶음)
-    fits(a, b): 단어 a..b-1 을 한 묶음으로 해도 되는지 추가로 따질 때.
-
-    방법: 묶음 수를 최소로 하면서, 그 안에서 묶음 길이의 차이를 가장 작게 하는 나누기를 고른다.
-    """
-    n = len(lengths)
-    if n == 0:
-        return []
-
-    def width(a: int, b: int) -> int:  # 단어 a..b-1 을 한 묶음으로 했을 때 글자 수
-        return sum(lengths[a:b]) + joiner_len * (b - a - 1)
-
-    # best[i] = (묶음 수, 길이 차이 벌점, 다음 묶음 시작) — 단어 i 부터 끝까지
-    inf = (math.inf, math.inf, -1)
-    best = [inf] * (n + 1)
-    best[n] = (0, 0, n)
-    for a in range(n - 1, -1, -1):
-        for b in range(a + 1, n + 1):
-            w = width(a, b)
-            single = b == a + 1
-            if w > limit and not single:
-                break
-            if fits is not None and not single and not fits(a, b):
+def make_tokens(transcript: Transcript, options: CueOptions, joiner: str) -> list[Token]:
+    marks = options.removed_marks
+    segments = sorted(transcript.segments, key=lambda s: (s.start is None, s.start or 0.0))
+    tokens: list[Token] = []
+    for index, segment in enumerate(segments):
+        for word in fix_stretched_words(timed_words(segment, joiner), transcript.speech):
+            raw = word.text.strip()
+            if not raw:
                 continue
-            count, penalty, _ = best[b]
-            candidate = (count + 1, penalty + (limit - min(w, limit)) ** 2, b)
-            if candidate[:2] < best[a][:2]:
-                best[a] = candidate
-    breaks, a = [], 0
-    while a < n:
-        breaks.append(a)
-        a = best[a][2]
-    return breaks
+            if is_punctuation_only(raw) and tokens and tokens[-1].segment == index:
+                # 부호만 따로 온 낱말('?', '。')은 앞 낱말에 붙인다 ("그래 ?" 가 되지 않게)
+                last = tokens[-1]
+                last.raw += raw
+                last.text = remove_marks(last.raw, marks)
+                last.end = max(last.end, word.end)
+                continue
+            text = remove_marks(raw, marks)
+            if text:
+                tokens.append(Token(text, raw, word.start, word.end, index))
+        if tokens and tokens[-1].segment == index:
+            tokens[-1].sentence_end = True  # Whisper 가 나눈 구간의 끝 = 문장 끝
+    for token in tokens:
+        token.sentence_end = token.sentence_end or ends_sentence(token.raw)
+    return tokens
 
 
-def _groups(items: list, breaks: list[int]) -> list[list]:
-    bounds = breaks + [len(items)]
-    return [items[bounds[k]:bounds[k + 1]] for k in range(len(breaks))]
+def _gap(left: Token, right: Token) -> float:
+    return max(0.0, right.start - left.end)
 
 
-def wrap_lines(texts: list[str], max_chars: int, max_lines: int, joiner: str = " ") -> str:
-    """단어들을 줄당 max_chars 이하로 줄바꿈한다. 두 줄 이상이면 줄 길이를 비슷하게.
+def split_runs(tokens: list[Token], options: CueOptions) -> list[list[Token]]:
+    """반드시 끊는 곳에서 나눈다: 말이 pause_split 초 이상 끊긴 곳, (문장 단위 분리) 문장 끝"""
+    runs: list[list[Token]] = []
+    for token in tokens:
+        if runs:
+            prev = runs[-1][-1]
+            hard = token.start - prev.end >= options.pause_split or (options.sentence_split and prev.sentence_end)
+            if not hard:
+                runs[-1].append(token)
+                continue
+        runs.append([token])
+    return runs
+
+
+def break_costs(run: list[Token], language: str | None, joins_without_spaces: bool) -> list[float]:
+    """costs[k] = 낱말 k 앞에서 끊는 비용 (linebreak.break_cost). costs[0] 은 0."""
+    costs = [0.0]
+    for left, right in zip(run, run[1:]):
+        cost = linebreak.break_cost(left.raw, right.raw, _gap(left, right), language, joins_without_spaces)
+        if left.segment != right.segment and not ends_sentence(left.raw):
+            cost += linebreak.SENTENCE_END  # 부호가 없어도 Whisper 가 나눈 문장의 끝
+        costs.append(cost)
+    return costs
+
+
+# ── 나누기·줄바꿈 ─────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Layout:
+    max_chars: int  # 줄당 최대 글자 수
+    max_lines: int
+    joiner: str  # 낱말 사이 ("" 또는 " ")
+    shortform_words: int | None
+    max_duration: float
+
+    @property
+    def joiner_len(self) -> int:
+        return len(self.joiner)
+
+
+def split_run(run: list[Token], layout: Layout, costs: list[float] | None) -> list[list[Token]]:
+    """끊김 없는 말 한 덩어리를 자막 하나 분량씩 나눈다."""
+    if layout.shortform_words:
+        if layout.joiner:
+            lengths, limit, joiner_len = [1] * len(run), layout.shortform_words, 0
+        else:
+            lengths = [len(t.text) for t in run]
+            limit, joiner_len = layout.shortform_words * SHORTFORM_CHARS_PER_WORD, 0
+        line_check = None
+    else:
+        lengths = [len(t.text) for t in run]
+        joiner_len = layout.joiner_len
+        limit = layout.max_chars * layout.max_lines + joiner_len * (layout.max_lines - 1)
+
+        def line_check(a: int, b: int) -> bool:
+            return linebreak.greedy_count(lengths[a:b], layout.max_chars, joiner_len) <= layout.max_lines
+
+    def allowed(a: int, b: int) -> bool:
+        if run[b - 1].end - run[a].start > layout.max_duration:
+            return False
+        return line_check is None or line_check(a, b)
+
+    breaks = linebreak.best_breaks(lengths, limit, joiner_len, costs, balance=True, allowed=allowed)
+    bounds = breaks + [len(run)]
+    return [run[bounds[k]:bounds[k + 1]] for k in range(len(breaks))]
+
+
+def wrap_lines(
+    texts: list[str], max_chars: int, max_lines: int, joiner: str = " ",
+    costs: list[float] | None = None, balance: bool = True,
+) -> str:
+    """낱말들을 줄당 max_chars 이하로 줄바꿈한다. balance 면 줄 길이를 비슷하게, 아니면 윗줄부터 채운다.
     max_lines 안에 다 들어가지 않으면 마지막 줄에 이어 붙인다 (내용을 버리지 않는다)."""
-    lines = [_join(g, joiner) for g in _groups(texts, _balanced_breaks([len(t) for t in texts], max_chars, len(joiner)))]
+    breaks = linebreak.best_breaks([len(t) for t in texts], max_chars, len(joiner), costs, balance=balance)
+    bounds = breaks + [len(texts)]
+    lines = [joiner.join(texts[bounds[k]:bounds[k + 1]]) for k in range(len(breaks))]
     if len(lines) > max_lines:
         lines = lines[: max_lines - 1] + [joiner.join(lines[max_lines - 1:])]
     return "\n".join(lines)
 
 
-def split_words(
-    words: list[Word], max_chars: int, max_lines: int, pause_split: float, joiner: str = " "
-) -> list[list[Word]]:
-    """한 구간의 단어들을 자막 하나 분량으로 나눈다: 먼저 긴 쉼에서 끊고, 그래도 길면 비슷한 길이로.
-    자막 하나는 줄당 max_chars 글자로 줄바꿈했을 때 max_lines 줄 안에 들어가야 한다."""
-    runs: list[list[Word]] = []
-    for word in words:
-        if runs and word.start - runs[-1][-1].end < pause_split:
-            runs[-1].append(word)
-        else:
-            runs.append([word])
-    chunks: list[list[Word]] = []
-    for run in runs:
-        lengths = [len(w.text) for w in run]
-
-        def fits(a: int, b: int) -> bool:
-            return len(_balanced_breaks(lengths[a:b], max_chars, len(joiner))) <= max_lines
-
-        breaks = _balanced_breaks(lengths, max_chars * max_lines + len(joiner) * (max_lines - 1), len(joiner), fits)
-        chunks.extend(_groups(run, breaks))
-    return chunks
-
-
-# ── 시간 정리 ─────────────────────────────────────────────────────
-
-
-def fix_timing(cues: list[Cue], min_duration: float) -> list[Cue]:
-    """시간 순서로 정렬하고, 너무 짧은 자막은 늘리고, 겹치는 자막은 앞 자막의 끝을 당긴다."""
-    cues = sorted(cues, key=lambda c: (c.start, c.end))
-    for k, cue in enumerate(cues):
-        next_start = cues[k + 1].start if k + 1 < len(cues) else math.inf
-        end = max(cue.end, cue.start + min_duration)
-        end = min(end, next_start)
-        if end <= cue.start:  # 다음 자막과 시작이 같을 만큼 붙어 있으면 아주 짧게라도 보이게
-            end = cue.start + 0.001
-        cue.start = round(cue.start, 3)
-        cue.end = round(end, 3)
-    return cues
-
-
 def build_cues(transcript: Transcript, options: CueOptions = CueOptions()) -> list[Cue]:
+    from clipcaption.engine.timing import apply_timing  # timing.py 가 이 파일의 Cue 를 쓰므로 여기서 불러온다
+
     joiner = "" if transcript.joins_without_spaces else " "
-    max_line = options.max_chars_per_line or default_max_chars(transcript.language)
-    max_lines = max(1, options.max_lines)
+    layout = Layout(
+        max_chars=options.max_chars_per_line or default_max_chars(transcript.language),
+        max_lines=1 if options.shortform_words else options.max_lines,
+        joiner=joiner,
+        shortform_words=options.shortform_words,
+        max_duration=options.max_duration,
+    )
     cues: list[Cue] = []
-    for segment in transcript.segments:
-        words = fix_stretched_words(timed_words(segment, joiner), transcript.speech)
-        for chunk in split_words(words, max_line, max_lines, options.pause_split, joiner):
-            text = wrap_lines([w.text for w in chunk], max_line, max_lines, joiner)
+    for run in split_runs(make_tokens(transcript, options, joiner), options):
+        costs = break_costs(run, transcript.language, transcript.joins_without_spaces) if options.natural_breaks else None
+        position = 0
+        for chunk in split_run(run, layout, costs):
+            chunk_costs = None if costs is None else [0.0] + costs[position + 1: position + len(chunk)]
+            position += len(chunk)
+            texts = [t.text for t in chunk]
+            if layout.shortform_words:
+                text = joiner.join(texts)
+            else:
+                text = wrap_lines(texts, layout.max_chars, layout.max_lines, joiner, chunk_costs, options.balance_lines)
             if text.strip():
-                cues.append(Cue(chunk[0].start, chunk[-1].end, text))
-    return fix_timing(cues, options.min_duration)
+                cues.append(Cue(min(t.start for t in chunk), max(t.end for t in chunk), text))
+    return apply_timing(cues, options)

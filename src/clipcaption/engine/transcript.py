@@ -8,10 +8,13 @@
 from __future__ import annotations
 
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 # 단어 사이에 띄어쓰기를 하지 않는 언어 (WhisperX 기준) — 글자 하나가 '단어'로 온다
 LANGUAGES_WITHOUT_SPACES = {"ja", "zh", "yue", "th", "lo", "my"}
+
+# 인식 결과 저장 파일(JSON)의 형식 번호. 모양을 바꾸면 올린다.
+TRANSCRIPT_FORMAT = 1
 
 
 def clean_text(text: str) -> str:
@@ -70,6 +73,32 @@ class Transcript:
         ]
         speech = [(add(a), add(b)) for a, b in self.speech]
         return Transcript(self.language, segments, self.engine, self.model, self.aligned, dict(self.info), speech)
+
+    # ── 저장·불러오기: 인식 결과를 저장해 두면 AI 를 다시 돌리지 않고 옵션만 바꿔 자막을 다시 만든다 ──
+
+    def to_dict(self) -> dict:
+        return {"format": TRANSCRIPT_FORMAT, **asdict(self)}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Transcript:
+        """to_dict() 로 저장한 것 (2단계 --json 으로 저장한 것도 읽힌다)"""
+        if not isinstance(data, dict) or not isinstance(data.get("segments"), list):
+            raise ValueError("인식 결과 파일이 아닙니다 (segments 가 없음).")
+        if int(data.get("format") or 1) > TRANSCRIPT_FORMAT:
+            raise ValueError("더 새 버전에서 저장한 인식 결과입니다. 프로그램을 업데이트하세요.")
+        segments = [
+            Segment(
+                start=s.get("start"), end=s.get("end"), text=str(s.get("text", "")),
+                words=[Word(str(w.get("text", "")), w.get("start"), w.get("end"), w.get("score"))
+                       for w in s.get("words", [])],
+            )
+            for s in data["segments"]
+        ]
+        return cls(
+            language=data.get("language"), segments=segments, engine=data.get("engine", ""),
+            model=data.get("model", ""), aligned=bool(data.get("aligned")), info=dict(data.get("info") or {}),
+            speech=[(float(a), float(b)) for a, b in data.get("speech", [])],
+        )
 
     @classmethod
     def from_worker_output(cls, data: dict) -> Transcript:

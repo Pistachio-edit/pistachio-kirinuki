@@ -7,12 +7,26 @@ from clipcaption.engine.cues import (
     CueOptions,
     build_cues,
     default_max_chars,
-    fix_timing,
-    split_words,
     timed_words,
     wrap_lines,
 )
+from clipcaption.engine.timing import apply_timing
 from clipcaption.engine.transcript import Segment, Transcript, Word
+
+
+def fix_timing(cues, min_duration):
+    """2단계의 시간 정리와 같은 조건 (최소 표시 시간만)"""
+    return apply_timing(cues, CueOptions(min_duration=min_duration))
+
+
+def split_words(words, max_chars, max_lines, pause_split, joiner=" "):
+    """단어들 → 자막별 단어 목록 (한 문장으로 보고 build_cues 로 나눔)"""
+    segment = Segment(words[0].start, words[-1].end, joiner.join(w.text for w in words), words)
+    options = CueOptions(max_chars_per_line=max_chars, max_lines=max_lines, pause_split=pause_split, min_duration=0)
+    texts = [c.text.replace("\n", joiner).split(joiner) if joiner else list(c.text.replace("\n", "")) for c in
+             build_cues(Transcript("ko" if joiner else "ja", [segment]), options)]
+    by_text = iter(words)
+    return [[next(by_text) for _ in chunk] for chunk in texts]
 
 
 def words_from(spec):

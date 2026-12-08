@@ -26,7 +26,8 @@
 | 0 | 완료 | 2026-12-07 | 폴더 구조, 이름 설정 파일, 내부 ID, 기술 스택, MIT 라이선스 |
 | 1 | 완료 | 2026-12-07 | UXP 시험판. 연결은 `localhost`만 됨, 자막 올리기는 반자동(원본 모니터 [덮어쓰기] 한 번), 겹침은 먼저 시작한 클립 우선 — SPEC 2장·4.3에 기록 |
 | 2 | 완료 | 2026-12-08 | 명령줄 `clipcaption-engine transcribe` → SRT (테스트 영상 8분 16초 → large-v3 float32, Mac CPU 약 2분 35초). 자막 시간: 말소리 찾기 → Whisper가 문장 시간 표시 → 문장 안에서만 단어 정렬 (WhisperX 기본 방식은 수 초~10초 넘게 어긋나서 바꿈, SPEC 3장). 짧은 자막 최소 1초. 짧은 외침 빠짐은 5단계로. GitHub 자동 테스트는 Windows만(Mac은 이 Mac에서). 미리보기는 번호 붙인 SRT만. 자막 AI는 Whisper+WhisperX 하나·모델 고르기 없음·설치 때 자동 설치로 결정(Qwen3-ASR 비교 후 제외). Mac 가속 방식은 4단계. 남은 것: GitHub 사용자 이름 변경 여부 |
-| 3-1 | 다음 차례 | | 자막 옵션 ①: 언어, 문장부호, 글자 수·줄 수, 줄바꿈, 타이밍 |
+| 3-1 | 사용자 확인 중 | 2026-12-08 | 자막 옵션 ① 전부 (기본값·동작은 SPEC 4.1 "3-1단계에서 정한 기본값과 동작"). 기본값 결과는 2단계와 자막 수·시간이 같고 줄바꿈만 더 자연스러움. `rebuild`로 AI 없이 옵션만 바꿔 다시 만들기. 테스트 영상 인식 결과는 `build/stt-test/게임 방송.transcript.json`에 보관 (3-2단계에서 재사용). 사용자 확인용 미리보기: `test-media/게임 방송.srt`(기본), `(2)`(숏폼 2단어), `(3)`(부호 빼기·여분·이어 붙이기·29.97fps) |
+| 3-2 | 다음 차례 | | 자막 옵션 ②: 텍스트 정리, 고급 옵션, 프리셋 |
 
 ## 폴더 구조
 
@@ -43,8 +44,13 @@ src/clipcaption/    앱 파이썬 코드 (clipcaption = 이름과 무관한 내�
     envs.py             자막 AI 가상환경 만들기·확인 (uv)
     env_definitions/    자막 AI 설치 목록 (pyproject.toml + uv.lock, 버전 고정)
     workers/            엔진 환경에서 실행되는 AI 작업 프로세스 (앱 코드를 불러오지 않음)
-    transcript.py       인식 결과 (엔진 공통 모양)
-    cues.py             인식 결과 → 자막 블록 (3-1단계에서 옵션 확장)
+    transcript.py       인식 결과 (엔진 공통 모양, JSON 저장·불러오기)
+    languages.py        자막 언어 목록 (Whisper 100개, 단어 시간 정밀 여부)
+    options.py          자막 옵션 — 기본값·허용 범위는 여기 한 곳 (3-1단계)
+    cues.py             인식 결과 → 자막 블록 (나누기 흐름)
+    punctuation.py      문장부호 빼기, 문장 끝 알아보기
+    linebreak.py        자연스러운 줄바꿈 (끊을 자리 점수, 나누기)
+    timing.py           시간 정리 (여분, 표시 시간, 읽기 속도, 이어 붙이기, 프레임, 최소 간격)
     export/             자막 파일 내보내기 (2단계 SRT, 7단계 나머지)
   gui/                앱 화면 PySide6 (9단계)
   downloader/         다운로더 (10단계)
@@ -65,7 +71,9 @@ test-media/         사용자 테스트 영상 — git에 올리지 않음
 - 자동 테스트 전체: `uv run pytest`
 - 플러그인 빌드: `uv run python scripts/build_premiere_plugin.py` (UXP Developer Tools에서 `build/premiere-plugin/manifest.json`을 Load & Watch)
 - 1단계 테스트 서버: `uv run python scripts/uxp_test_server.py` (진짜 엔진은 8단계)
-- 자막 엔진 (명령줄, 2단계): `uv run clipcaption-engine status` / `install whisperx` / `transcribe <영상> [--language ko --start 1:30 --end 2:00 -o 저장.srt --json 결과.json]`
+- 자막 엔진 (명령줄, 2단계): `uv run clipcaption-engine status` / `install whisperx` / `languages` / `transcribe <영상> [--language ko --start 1:30 --end 2:00 -o 저장.srt --json 결과.json] [자막 옵션]`
+  - 자막 옵션만 바꿔 다시 만들기 (AI 다시 안 돌림, 몇 초): `rebuild 결과.json [-o 저장.srt] [자막 옵션]`. 옵션 목록은 `rebuild --help` (예: `--shortform 2`, `--remove-punctuation .,`, `--fps 29.97 --lead-in 200 --chain`).
+  - 사용자에게 보여 줄 미리보기는 `-o` 없이 영상 옆에 번호 붙인 SRT로 (`게임 방송.srt`, `게임 방송 (2).srt` …).
   - 엔진 환경·모델·캐시는 저장 폴더(Mac `~/Library/Application Support/clipcaption`)에 생긴다. 테스트 때 위치를 바꾸려면 환경 변수 `CLIPCAPTION_DATA_DIR`.
   - 진짜 WhisperX 자동 시험(`tests/test_engine_whisperx_real.py`)은 엔진 환경과 모델이 이미 받아져 있을 때만 돈다 (GitHub 자동 테스트에서는 건너뜀).
 - uv 위치: `~/.local/bin/uv` (Python 3.12는 uv가 받아서 관리. 시스템 Python 3.14는 쓰지 않는다)

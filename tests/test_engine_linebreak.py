@@ -1,0 +1,142 @@
+"""자연스러운 줄바꿈 (engine/linebreak.py) — 끊을 자리 점수와 나누기."""
+
+import pytest
+
+from clipcaption.engine.cues import wrap_lines
+from clipcaption.engine.linebreak import BAD, best_breaks, break_cost, greedy_count
+
+
+def ko(left, right, gap=0.0):
+    return break_cost(left, right, gap, "ko")
+
+
+# ── 끊을 자리 점수: 낮을수록 좋은 자리 ──
+
+
+def test_after_punctuation_is_good():
+    assert ko("그래.", "가자") < ko("그래", "가자")
+    assert ko("어,", "그래") < ko("어", "그래")
+    assert ko("그래.", "가자") < ko("어,", "그래")  # 문장 끝이 쉼표보다 더 좋은 자리
+
+
+def test_pause_is_good_place():
+    assert ko("그래서", "갔어", gap=0.4) < ko("그래서", "갔어", gap=0.0)
+
+
+@pytest.mark.parametrize("left, right", [
+    ("3", "개"),  # 숫자와 단위
+    ("이", "게임"),  # 꾸미는 말
+    ("안", "돼"),  # 부정
+    ("할", "수"),  # 의존 명사 앞
+    ("수", "있어"),  # 의존 명사 뒤
+    ("먹을", "거야"),
+    ("본", "적이"),
+])
+def test_korean_bad_places(left, right):
+    assert ko(left, right) >= BAD
+
+
+def test_dependent_noun_only_glues_to_its_predicate():
+    assert ko("거", "같아") >= BAD and ko("줄", "몰랐어") >= BAD
+    assert ko("거", "활성화") < BAD  # '다른 거 | 활성화' 는 괜찮다
+
+
+def test_korean_auxiliary_verb_is_somewhat_bad():
+    assert ko("해", "봐") > 0
+    assert ko("하고", "있어") > 0
+    assert ko("하고", "있어") > ko("하고", "나서")
+
+
+def test_korean_light_verbs_stay_with_noun():
+    """'활성화 | 되어있는', '게임 | 하자' 는 어색하다 (테스트 영상: '다른 거 활성화 / 되어있는 건 더 없나?')"""
+    assert ko("활성화", "되어있는") >= BAD
+    assert ko("게임", "하자") > 0
+    assert ko("게임", "하나만") <= 0  # '하나' 는 '하다' 가 아님
+    assert ko("진짜", "되게") <= 0  # '되게' (아주) 도 아님
+    texts = ["다른", "거", "활성화", "되어있는", "건", "더", "없나?"]
+    costs = [0.0] + [ko(a, b) for a, b in zip(texts, texts[1:])]
+    assert wrap_lines(texts, 16, 2) == "다른 거 활성화\n되어있는 건 더 없나?"  # 길이만 보면
+    assert "활성화\n되어있는" not in wrap_lines(texts, 16, 2, costs=costs)
+
+
+def test_korean_game_word_is_not_mistaken_for_dependent_noun():
+    """'게임' 은 '게'(것이)와 다르다 — 앞에서 끊어도 된다"""
+    assert ko("새로운", "게임") < BAD
+
+
+def test_korean_conjunction_and_connective_endings():
+    assert ko("갔는데", "그래서") < ko("갔는데", "밥을")  # 접속어 앞은 좋은 자리
+    assert ko("그래서", "밥을") > ko("먹고", "나서")  # 접속어 바로 뒤는 별로
+    assert ko("먹고", "나서") < ko("먹을", "나서")  # 연결 어미 뒤는 조금 좋음
+
+
+def test_modifier_followed_by_punctuation_is_not_a_modifier():
+    assert ko("그,", "뭐냐") < 0
+
+
+def test_english_rules():
+    assert break_cost("the", "game", 0, "en") >= BAD
+    assert break_cost("game", "and", 0, "en") < break_cost("game", "is", 0, "en")
+    assert break_cost("it.", "Then", 0, "en") < 0
+
+
+@pytest.mark.parametrize("left, right", [("す", "。"), ("「", "こ"), ("ち", "ょ"), ("ラ", "ー")])
+def test_japanese_line_start_rules(left, right):
+    assert break_cost(left, right, 0, "ja", joins_without_spaces=True) >= BAD
+
+
+def test_japanese_prefers_hiragana_to_kanji_boundary():
+    good = break_cost("は", "学", 0, "ja", True)  # 私は | 学校
+    bad = break_cost("学", "校", 0, "ja", True)  # 学 | 校
+    assert good < bad
+
+
+def test_chinese_punctuation():
+    assert break_cost("好", "，", 0, "zh", True) >= BAD
+    assert break_cost("好，", "我", 0, "zh", True) < 0
+
+
+# ── 나누기 ──
+
+
+def test_greedy_count():
+    assert greedy_count([3, 3, 3], 7, 1) == 2
+    assert greedy_count([20], 10, 1) == 1
+    assert greedy_count([], 10, 1) == 0
+
+
+def test_best_breaks_minimum_count_first():
+    """자연스러운 자리를 따르느라 줄 수가 늘지 않는다"""
+    costs = [0, 0, -1000, 0]  # 낱말 2 앞이 아주 좋은 자리여도
+    breaks = best_breaks([4, 4, 4, 4], 9, 1, costs)
+    assert len(breaks) == 2
+
+
+def test_best_breaks_follows_costs_within_same_count():
+    lengths = [3, 3, 3, 3]
+    assert best_breaks(lengths, 11, 1) == [0, 2]  # 균형: 2 + 2
+    assert best_breaks(lengths, 11, 1, costs=[0, -200, 0, 0]) == [0, 1]  # 좋은 자리가 있으면 거기서
+
+
+def test_best_breaks_without_balance_fills_first_group():
+    assert best_breaks([3, 3, 3, 3], 11, 1, balance=False) == [0, 3]
+
+
+def test_best_breaks_allowed_constraint():
+    breaks = best_breaks([1, 1, 1, 1], 100, 0, allowed=lambda a, b: b - a <= 2)
+    assert breaks == [0, 2]
+
+
+def test_wrap_lines_natural_break():
+    """'근데 왜 이렇게 다 / 맘마를 …' 가 아니라 '근데 왜 이렇게 / 다 맘마를 …' (테스트 영상)"""
+    texts = ["근데", "왜", "이렇게", "다", "맘마를", "좋아하세요"]
+    costs = [0.0] + [ko(a, b) for a, b in zip(texts, texts[1:])]
+    assert wrap_lines(texts, 16, 2, costs=costs) == "근데 왜 이렇게\n다 맘마를 좋아하세요"
+    assert wrap_lines(texts, 16, 2) == "근데 왜 이렇게 다\n맘마를 좋아하세요"  # 자연스러운 줄바꿈 없이 길이만
+
+
+def test_wrap_lines_without_balance():
+    texts = ["오늘은", "정말", "재미있는", "게임을", "해볼", "거예요"]
+    top, bottom = wrap_lines(texts, 16, 2, balance=False).split("\n")
+    assert len(top) >= len(bottom) and len(top) <= 16
+    assert (top, bottom) == ("오늘은 정말 재미있는 게임을", "해볼 거예요")
