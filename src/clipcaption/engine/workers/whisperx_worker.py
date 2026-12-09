@@ -725,7 +725,10 @@ def relisten(whisperx, request: dict, devices: Devices, settings: dict, audio, l
         return []
     duration = len(audio) / SAMPLE_RATE
     clips = [(max(0.0, a - RELISTEN_PAD), min(duration, b + RELISTEN_PAD)) for a, b in regions]
-    _chunks, found, _language, _curve = recognize(whisperx, request, devices, settings, audio, language,
+    # 인식 힌트는 쓰지 않는다: 짧은 조각에서는 Whisper 가 게임 소리뿐인 곳에 힌트 문장을 그대로 적거나("흡입 반사,
+    # 님들아, 웁스") 영어 대사를 번역해 적는다 (5단계 최종 검토 — SPEC.md 3장). 다시 듣는 말은 주로 짧은 외침이다.
+    plain = {**settings, "initial_prompt": None}
+    _chunks, found, _language, _curve = recognize(whisperx, request, devices, plain, audio, language,
                                                   "transcribe", regions=clips)
     found = [s for s in found if str(s.get("text", "")).strip() and s.get("start") is not None]
     candidates = []

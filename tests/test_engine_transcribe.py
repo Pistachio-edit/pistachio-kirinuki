@@ -767,6 +767,24 @@ def test_worker_relisten_regions_join_close_gaps():
     assert worker.relisten_regions([word], [[0.0, 1.0], [1.2, 2.0]]) == [(0.0, 0.8), (1.35, 2.0)]
 
 
+def test_worker_relisten_does_not_use_the_hint(monkeypatch):
+    """인식 힌트는 다시 듣기에 쓰지 않는다 — 짧은 조각에서 Whisper 가 게임 소리뿐인 곳에 힌트 문장을 그대로 적어 냄
+    (5단계 최종 검토). 음성 감지 민감도는 그대로, 처음 받아 적기의 설정도 그대로."""
+    worker = load_worker("whisperx")
+    seen = {}
+
+    def recognize(whisperx, request, devices, settings, audio, language, task, regions=None):
+        seen.update(prompt=settings["initial_prompt"], onset=settings["vad_options"]["vad_onset"], regions=regions)
+        return [], [], language, None
+
+    monkeypatch.setattr(worker, "recognize", recognize)
+    settings = worker.asr_settings({"initial_prompt": "흡입 반사, 님들아", "vad_onset": 0.6})
+    segments = [{"start": 1.0, "end": 1.5, "text": "가", "words": [{"word": "가", "start": 1.0, "end": 1.5, "score": 0.9}]}]
+    assert worker.relisten(None, {}, None, settings, [0.0] * 16000 * 10, "ko", segments, [(0.5, 5.0)], None) == []
+    assert seen["regions"] and seen["prompt"] is None and seen["onset"] == 0.6
+    assert settings["initial_prompt"] == "흡입 반사, 님들아"
+
+
 def test_worker_align_windows_share_region_between_candidates():
     worker = load_worker("whisperx")
     regions = [(10.0, 12.0), (30.0, 45.0)]

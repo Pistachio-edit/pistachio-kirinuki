@@ -181,3 +181,11 @@ def test_worker_output_with_speakers():
     # 화자 구분을 하지 않았으면 None (0명과 구별)
     assert Transcript.from_worker_output({"language": "ko", "segments": []}).speaker_turns is None
     assert Transcript.from_worker_output({"language": "ko", "segments": [], "speaker_turns": []}).diarized is True
+
+
+def test_unknown_words_take_the_sentence_speaker_before_smoothing():
+    """화자 구간과 겹치지 않는 문장: 1초 안에서 가까운 화자를 찾은 단어와 못 찾은 단어가 섞이면, 못 찾은 단어도
+    그 화자로 (짧은 화자 바뀜 다듬기에서 아는 화자가 '모름'으로 바뀌지 않게)"""
+    mapping = SpeakerMap([(0.0, 1.0, "A")])
+    words = [Word("가", 1.5, 1.7), Word("나", 2.5, 3.0), Word("다", 3.0, 3.6)]  # 가: A 에서 0.5초, 나·다: 1초 넘게
+    assert mapping.word_speakers(words) == ["A", "A", "A"]

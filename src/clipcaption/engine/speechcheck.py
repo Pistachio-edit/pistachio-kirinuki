@@ -23,6 +23,7 @@ AI 를 다시 돌리지 않고 바꿀 수 있다 (rebuild, 9단계 미리보기)
      말소리 구간 밖(말소리일 확률 0.5 미만)에 놓인 문장도 시간이 의심스럽다: 2초 안의 말소리 구간에서 다시 들은
      같은 말이 있으면 그 후보를 쓴다 ("안녕!"을 1.2초 일찍 표시 → 다시 듣기가 제자리에서 찾음).
   4. 받아 적은 문장과 시간이 겹치는 후보(같은 소리를 다르게 들은 것), 2초 안에 같은 말이 이미 있는 후보를 빼고
+     (긴 문장은 후보 앞뒤 2초 안의 낱말만 비교한다)
      (후보끼리는 말소리가 더 분명한 것부터), 남은 후보를 더한다 (빠졌던 짧은 외침 "와우!", "헤이!" 등).
 
 예전(4단계까지) 인식 결과에는 말소리 확률·후보가 없다 → 아무것도 바꾸지 않는다.
@@ -236,6 +237,15 @@ def same_text(candidate: str, original: str) -> bool:
     return candidate == original or SequenceMatcher(None, candidate, original).ratio() >= REPLACE_TEXT
 
 
+def text_near(segment: Segment, start: float, end: float) -> str:
+    """문장 중 start~end 앞뒤 DUPLICATE_RANGE 초 안의 낱말들 (비교용 글). 단어 시간을 모르면 문장 전체.
+    긴 문장 첫머리의 "아"가 몇 초 뒤의 다른 "아!"를 '같은 말'로 만들지 않게 (5단계 최종 검토)"""
+    if not _timed_words(segment):
+        return normalize(segment.text)
+    return normalize(" ".join(w.text for w in segment.words if w.has_time and w.end >= start - DUPLICATE_RANGE
+                              and w.start <= end + DUPLICATE_RANGE))
+
+
 def _speech_turn(speech, start: float, end: float):
     """start~end 와 가장 많이 겹치는 말소리 구간 (모르면 None)"""
     best, overlap = None, 0.0
@@ -345,7 +355,7 @@ def select_segments(transcript: Transcript) -> Selection:
                 problem = "overlap"
                 break
             if (span[0] - DUPLICATE_RANGE <= c_end and c_start <= span[1] + DUPLICATE_RANGE
-                    and same_words(normalize(seg.text), text)):
+                    and same_words(text_near(seg, c_start, c_end), text)):
                 problem = "duplicate"
                 break
         if problem:

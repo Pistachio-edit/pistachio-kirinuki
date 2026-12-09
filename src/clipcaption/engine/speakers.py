@@ -79,6 +79,12 @@ class SpeakerMap:
             if who is None:
                 who = majority or (self.nearest((word.start + word.end) / 2) if word.has_time else None)
             result.append(who)
+        # 가까운 화자로 찾은 단어와 못 찾은 단어가 섞이면 못 찾은 단어는 그 문장에서 가장 많은 화자로
+        # (아래 다듬기에서 아는 화자가 '모름'으로 바뀌지 않게)
+        found = Counter(who for who in result if who is not None)
+        if found and None in result:
+            fill = found.most_common(1)[0][0]
+            result = [fill if who is None else who for who in result]
         return smooth_short_turns(words, result)
 
 

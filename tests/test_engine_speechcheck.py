@@ -104,6 +104,18 @@ def test_candidate_heard_twice_is_dropped():
     assert [r for _c, r in selection.rejected] == ["duplicate"]
 
 
+def test_duplicate_compares_only_words_near_the_candidate():
+    """긴 문장 첫머리의 "아"는 2.7초 뒤의 다른 "아!"와 같은 말이 아니다 — 후보 앞뒤 2초 안의 낱말만 비교한다.
+    가까이 있는 같은 말은 여전히 중복이다."""
+    long = seg([("아", 385.2, 385.4), ("눈깔", 385.5, 385.9), ("왜", 386.0, 386.2), ("저래", 386.3, 386.7),
+                ("너무", 387.0, 387.3), ("징그러운데?", 387.4, 387.8)])
+    far = seg([("아!", 389.0, 389.2)], relisten=True)  # 마지막 단어와 2초 안, 첫 단어 "아"와는 3.6초
+    near = seg([("징그러운데", 388.6, 389.0)], relisten=True)
+    selection = sc.select_segments(Transcript("ko", [long, far, near]))
+    assert texts(selection.added) == ["아!"]
+    assert [(c.text, r) for c, r in selection.rejected] == [("징그러운데", "duplicate")]
+
+
 def test_suspect_segment_is_replaced_by_candidate_at_right_place():
     """테스트 영상: Whisper 가 "아 그래?"를 10초 일찍(71.3초) 표시해 단어가 한곳에 몰림 →
     그 자리를 다시 들은 후보(81.0초)가 있으면 후보를 쓴다"""
