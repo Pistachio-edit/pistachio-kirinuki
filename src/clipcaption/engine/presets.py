@@ -57,8 +57,10 @@ BUILTIN_PRESETS: tuple[Preset, ...] = (
            description="놀람·반응(\"어?\", \"우와\")과 강조 반복은 그대로 두고, 자막을 말이 끝난 뒤 0.3초 더 남기며 "
                        "짧은 틈은 이어 붙임. (음악) 같은 소리 태그는 뺌."),
     Preset("인터뷰·대화", builtin_id="interview",
-           cues=CueOptions(remove_fillers=True, remove_repeats=True, sound_tags="remove"),
-           description="추임새(\"음\", \"어\")와 말 더듬을 정리하고 소리 태그를 뺌."),
+           recognition=RecognitionOptions(diarize=True),
+           cues=CueOptions(remove_fillers=True, remove_repeats=True, sound_tags="remove", speaker_dash=True),
+           description="추임새(\"음\", \"어\")와 말 더듬을 정리하고 소리 태그를 뺌. 화자를 구분해(토큰이 있을 때) "
+                       "화자가 바뀌면 새 자막, 짧게 주고받는 말은 \"- 안녕\" / \"- 반가워\" 대시 표시."),
 )
 
 

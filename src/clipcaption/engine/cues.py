@@ -1,16 +1,19 @@
 """인식 결과(단어별 시간) → 자막 블록 (SPEC.md 4.1).
 
 흐름:
+  0. 쓸 문장 고르기 — 말소리가 없는 곳(배경음악·효과음)의 말 빼기, 다시 듣기 후보 고르기 (speechcheck.py, 5단계)
   1. 단어 시간 채우기 — 정렬에 실패한 단어(숫자 등)에 앞뒤 시간을 나눠 줌
   2. 늘어진 단어 고치기 — AI 가 비정상적으로 길게 늘여 놓은 단어를 말소리 구간에 맞춰 줄임 (2단계)
   3. 텍스트 정리 — 소리 태그·추임새·반복어·숫자 표기·찾아 바꾸기·비속어 (textclean.py, 3-2단계)
-  4. 낱말 만들기 — 문장부호 옵션 적용 (punctuation.py). 문장 끝은 빼기 전의 부호로 판단
+  4. 낱말 만들기 — 문장부호 옵션 적용 (punctuation.py). 문장 끝은 빼기 전의 부호로 판단.
+     화자 구분을 한 결과면 낱말마다 화자를 붙이고 뺄 화자의 말은 뺀다 (speakers.py, 5단계)
      (Premiere용이면 여기서 앞부분을 잘라 내고 시간을 당김 — cut_tokens)
-  5. 반드시 끊는 곳 — 말이 오래 끊긴 곳, (문장 단위 분리를 켜면) 문장 끝. 최소 표시 시간만큼 보여 줄 수 없는
-     짧은 문장은 다음 문장과 합침
+  5. 반드시 끊는 곳 — 말이 오래 끊긴 곳, (문장 단위 분리를 켜면) 문장 끝, (화자가 바뀌면 새 자막) 화자가 바뀐 곳.
+     최소 표시 시간만큼 보여 줄 수 없는 짧은 문장은 다음 문장과 합침
   6. 자막 하나 분량으로 나누기 — 글자 수·줄 수(숏폼이면 N단어 또는 N×4자)·최대 표시 시간 안에서,
      자막 수를 가장 적게 + 길이를 비슷하게(숏폼은 보지 않음) + 끊기 좋은 자리 (linebreak.py)
-  7. 줄바꿈 — 같은 방법으로 줄을 나눔 (줄 길이 균형을 끄면 윗줄부터 채움)
+  7. 줄바꿈 — 같은 방법으로 줄을 나눔 (줄 길이 균형을 끄면 윗줄부터 채움). 화자 표시를 켜면 "[화자1] "
+     (대시 표시를 켜면 짧게 주고받는 두 화자의 한 줄짜리 자막을 "- 안녕\n- 반가워" 한 자막으로)
   8. 시간 정리 — 여분, 최소·최대 표시 시간, 읽기 속도, 이어 붙이기, 프레임 맞춤, 최소 간격 (timing.py)
 옵션과 기본값은 options.py.
 """
@@ -23,11 +26,14 @@ from dataclasses import dataclass
 from clipcaption.engine import linebreak
 from clipcaption.engine.options import CueOptions
 from clipcaption.engine.punctuation import ends_sentence, is_punctuation_only, remove_marks
+from clipcaption.engine.speakers import SpeakerChoices, SpeakerMap, speaker_numbers
+from clipcaption.engine.speechcheck import select_segments
 from clipcaption.engine.textclean import clean_words, is_syllable_char
 from clipcaption.engine.textlists import TextLists
 from clipcaption.engine.transcript import Segment, Transcript, Word
 
-__all__ = ["Cue", "CueOptions", "build_cues", "default_max_chars", "timed_words", "fix_stretched_words", "wrap_lines"]
+__all__ = ["Cue", "CueOptions", "SpeakerChoices", "build_cues", "default_max_chars", "timed_words",
+           "fix_stretched_words", "wrap_lines"]
 
 # 언어별 기본 줄당 글자 수 (넷플릭스 자막 기준과 비슷한 값). 없는 언어는 DEFAULT_MAX_CHARS.
 DEFAULT_MAX_CHARS_BY_LANGUAGE = {"ko": 16, "ja": 13, "zh": 16, "yue": 16}
@@ -39,6 +45,7 @@ class Cue:
     start: float
     end: float
     text: str  # 줄바꿈은 "\n"
+    speaker: int | None = None  # 화자 번호 (화자 구분을 했을 때. 여러 화자가 섞였거나 모르면 None)
 
 
 def default_max_chars(language: str | None) -> int:
@@ -153,16 +160,27 @@ class Token:
     end: float
     segment: int  # 몇 번째 문장(Whisper 가 나눈 구간)인가
     sentence_end: bool = False
+    speaker: int | None = None  # 화자 번호 (화자 구분을 하지 않았거나 모르면 None)
 
 
-def make_tokens(transcript: Transcript, options: CueOptions, joiner: str, lists: TextLists | None = None) -> list[Token]:
+def make_tokens(transcript: Transcript, options: CueOptions, joiner: str, lists: TextLists | None = None,
+                speakers: SpeakerChoices | None = None) -> list[Token]:
     marks = options.removed_marks
     lists = lists if lists is not None else TextLists()
-    segments = sorted(transcript.segments, key=lambda s: (s.start is None, s.start or 0.0))
+    speakers = speakers or SpeakerChoices()
+    chosen = select_segments(transcript).segments
+    segments = sorted(chosen, key=lambda s: (s.start is None, s.start or 0.0))
+    mapping = SpeakerMap(transcript.speaker_turns) if transcript.diarized else None
+    numbers = speaker_numbers(transcript, chosen) if mapping else {}
     tokens: list[Token] = []
     for index, segment in enumerate(segments):
         words = fix_stretched_words(timed_words(segment, joiner), transcript.speech)
-        for word in clean_words(words, options, lists, transcript.language, joiner):
+        words = clean_words(words, options, lists, transcript.language, joiner)
+        who = mapping.word_speakers(words) if mapping else [None] * len(words)
+        for word, label in zip(words, who):
+            speaker = numbers.get(label) if label is not None else None
+            if speaker is not None and speaker in speakers.excluded:
+                continue  # 뺄 화자의 말 (게임 캐릭터 대사 등)
             raw = word.text.strip()
             if not raw:
                 continue
@@ -175,7 +193,7 @@ def make_tokens(transcript: Transcript, options: CueOptions, joiner: str, lists:
                 continue
             text = remove_marks(raw, marks)
             if text:
-                tokens.append(Token(text, raw, word.start, word.end, index))
+                tokens.append(Token(text, raw, word.start, word.end, index, speaker=speaker))
         if tokens and tokens[-1].segment == index:
             tokens[-1].sentence_end = True  # Whisper 가 나눈 구간의 끝 = 문장 끝
     for token in tokens:
@@ -200,8 +218,14 @@ def _gap(left: Token, right: Token) -> float:
     return max(0.0, right.start - left.end)
 
 
+def speaker_changed(left: Token, right: Token) -> bool:
+    """두 낱말의 화자가 다른가 (한쪽이라도 모르면 같은 것으로 본다)"""
+    return left.speaker is not None and right.speaker is not None and left.speaker != right.speaker
+
+
 def split_runs(tokens: list[Token], options: CueOptions) -> list[list[Token]]:
-    """반드시 끊는 곳에서 나눈다: 말이 pause_split 초 이상 끊긴 곳, (문장 단위 분리) 문장 끝.
+    """반드시 끊는 곳에서 나눈다: 말이 pause_split 초 이상 끊긴 곳, (문장 단위 분리) 문장 끝,
+    (화자가 바뀌면 새 자막 또는 대시 표시) 화자가 바뀐 곳.
 
     문장 끝이라도 그 덩어리를 최소 표시 시간만큼 보여 줄 수 없으면(다음 말이 덩어리 시작부터 최소 표시 시간 안에
     시작) 끊지 않고 다음 문장과 합친다 — '헉! / 시험체?' 처럼 잠깐 보였다 사라지는 자막이 생기지 않게 (SPEC.md 4.1).
@@ -214,7 +238,8 @@ def split_runs(tokens: list[Token], options: CueOptions) -> list[list[Token]]:
             pause = token.start - prev.end >= options.pause_split
             sentence = (options.sentence_split and prev.sentence_end
                         and token.start - run[0].start >= options.min_duration)
-            if not (pause or sentence):
+            speaker = (options.speaker_split or options.speaker_dash) and speaker_changed(prev, token)
+            if not (pause or sentence or speaker):
                 run.append(token)
                 continue
         runs.append([token])
@@ -294,11 +319,49 @@ def wrap_lines(
     return "\n".join(lines)
 
 
+def label_texts(chunk: list[Token], texts: list[str], speakers: SpeakerChoices) -> list[str]:
+    """화자 표시: 자막 첫 낱말과 화자가 바뀌는 낱말 앞에 "[화자1] " """
+    labeled = list(texts)
+    for k, token in enumerate(chunk):
+        if token.speaker is not None and (k == 0 or speaker_changed(chunk[k - 1], token)
+                                          or chunk[k - 1].speaker is None):
+            labeled[k] = f"[{speakers.label(token.speaker)}] {labeled[k]}"
+    return labeled
+
+
+def chunk_speaker(chunk: list[Token]) -> int | None:
+    found = {t.speaker for t in chunk}
+    return found.pop() if len(found) == 1 else None
+
+
+def dash_dialogue(cues: list[Cue], options: CueOptions, max_lines: int) -> list[Cue]:
+    """대시 표시: 짧게 주고받는 두 화자의 한 줄짜리 자막을 한 자막으로 "- 안녕\n- 반가워".
+    다음 말이 '말이 끊기면 새 자막' 기준보다 빨리 이어지고, 합쳐도 최대 표시 시간 안일 때만."""
+    if max_lines < 2:
+        return cues
+    merged: list[Cue] = []
+    k = 0
+    while k < len(cues):
+        cur = cues[k]
+        nxt = cues[k + 1] if k + 1 < len(cues) else None
+        if (nxt is not None and cur.speaker is not None and nxt.speaker is not None and cur.speaker != nxt.speaker
+                and "\n" not in cur.text and "\n" not in nxt.text
+                and nxt.start - cur.end < options.pause_split
+                and nxt.end - cur.start <= options.max_duration):
+            merged.append(Cue(cur.start, nxt.end, f"- {cur.text}\n- {nxt.text}"))
+            k += 2
+        else:
+            merged.append(cur)
+            k += 1
+    return merged
+
+
 def build_cues(transcript: Transcript, options: CueOptions = CueOptions(), cut_front: float = 0.0,
-               lists: TextLists | None = None) -> list[Cue]:
+               lists: TextLists | None = None, speakers: SpeakerChoices | None = None) -> list[Cue]:
     """인식 결과 → 자막 블록. cut_front 초를 주면 앞부분을 잘라 낸 시간 기준으로 만든다 (Premiere용:
     transcript.keyframe_offset). 자르기는 여분·프레임 맞춤 같은 시간 처리 전에 해서 Premiere 타임라인 기준으로 맞춘다.
-    lists: 텍스트 정리 목록 (추임새·비속어·찾아 바꾸기 — 저장한 것은 textlists.load_text_lists()). 없으면 기본 목록."""
+    lists: 텍스트 정리 목록 (추임새·비속어·찾아 바꾸기 — 저장한 것은 textlists.load_text_lists()). 없으면 기본 목록.
+    speakers: 파일마다 정하는 화자 이름·뺄 화자 (화자 구분을 한 결과에만 — speakers.py)."""
     from clipcaption.engine.timing import apply_timing  # timing.py 가 이 파일의 Cue 를 쓰므로 여기서 불러온다
 
     joiner = "" if transcript.joins_without_spaces else " "
@@ -310,7 +373,8 @@ def build_cues(transcript: Transcript, options: CueOptions = CueOptions(), cut_f
         max_duration=options.max_duration,
     )
     cues: list[Cue] = []
-    tokens = make_tokens(transcript, options, joiner, lists)
+    speakers = speakers or SpeakerChoices()
+    tokens = make_tokens(transcript, options, joiner, lists, speakers)
     if cut_front > 0:
         tokens = cut_tokens(tokens, cut_front)
     for run in split_runs(tokens, options):
@@ -320,10 +384,14 @@ def build_cues(transcript: Transcript, options: CueOptions = CueOptions(), cut_f
             chunk_costs = None if costs is None else [0.0] + costs[position + 1: position + len(chunk)]
             position += len(chunk)
             texts = [t.text for t in chunk]
+            if options.speaker_labels == "prefix":
+                texts = label_texts(chunk, texts, speakers)
             if layout.shortform_words:
                 text = joiner.join(texts)
             else:
                 text = wrap_lines(texts, layout.max_chars, layout.max_lines, joiner, chunk_costs, options.balance_lines)
             if text.strip():
-                cues.append(Cue(min(t.start for t in chunk), max(t.end for t in chunk), text))
+                cues.append(Cue(min(t.start for t in chunk), max(t.end for t in chunk), text, chunk_speaker(chunk)))
+    if options.speaker_dash and not layout.shortform_words:
+        cues = dash_dialogue(sorted(cues, key=lambda c: c.start), options, layout.max_lines)
     return apply_timing(cues, options)

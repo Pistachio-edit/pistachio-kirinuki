@@ -111,7 +111,11 @@ def test_every_worker_stage_has_korean_text():
 
     source = (WORKERS_DIR / "whisperx_worker.py").read_text(encoding="utf-8")
     stages = set(re.findall(r'emit\("stage", stage="(\w+)"\)', source))
-    assert stages >= {"load_model", "download_model", "detect_speech", "transcribe", "load_align_model", "align"}
+    # 받아 적기와 다시 듣기는 같은 함수가 stage=work 로 알린다
+    assert 'work = "transcribe" if regions is None else "relisten"' in source
+    stages |= {"transcribe", "relisten"}
+    assert stages >= {"load_model", "download_model", "detect_speech", "transcribe", "load_align_model", "align",
+                      "relisten", "diarize"}
     assert stages <= set(cli.STAGE_TEXT)
 
 
@@ -574,3 +578,127 @@ def test_transcribe_translate_flag(tmp_path, monkeypatch, capsys):
 
 def test_timing_text_for_translation():
     assert "문장 단위" in cli.timing_text({"aligned": False, "align_error": "translated"})
+
+
+# ── 5단계: 화자 옵션, 다시 듣기·거르기 알림 ──
+
+
+def diarized_transcript(tmp_path):
+    words = [Word("안녕", 0.0, 0.4, 0.9, 0.9), Word("반가워", 0.5, 0.9, 0.9, 0.9)]
+    reply = [Word("나도", 1.1, 1.4, 0.9, 0.9), Word("반가워", 1.5, 1.9, 0.9, 0.9)]
+    game = [Word("Are", 3.0, 3.2, 0.9, 0.9), Word("you", 3.2, 3.4, 0.9, 0.9), Word("alive?", 3.4, 3.9, 0.9, 0.9)]
+    transcript = Transcript("ko", [
+        Segment(0.0, 0.9, "안녕 반가워", words, vad=0.9),
+        Segment(1.1, 1.9, "나도 반가워", reply, vad=0.9),
+        Segment(3.0, 3.9, "Are you alive?", game, vad=0.9),
+        Segment(6.0, 6.5, "됐다", [Word("됐다", 6.0, 6.5, 0.9, 0.02)], vad=0.02),  # 효과음 자리
+    ], "whisperx", "large-v3", True,
+        speaker_turns=[(0.0, 1.0, "SPEAKER_00"), (1.05, 2.0, "SPEAKER_01"), (2.9, 4.0, "SPEAKER_02")])
+    path = tmp_path / "대화.json"
+    path.write_text(json.dumps(transcript.to_dict(), ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def srt_texts(path):
+    blocks = path.read_text(encoding="utf-8").strip().split("\n\n")
+    return ["\n".join(b.splitlines()[2:]) for b in blocks]
+
+
+def test_speaker_option_flags():
+    options = options_for(["--speaker-labels", "prefix", "--no-speaker-split", "--dash"])
+    assert options == CueOptions(speaker_labels="prefix", speaker_split=False, speaker_dash=True)
+    args = cli.build_parser().parse_args(["rebuild", "x.json", "--exclude-speaker", "3", "--exclude-speaker", "2",
+                                          "--speaker-name", "1=철수", "--speaker-name", "2= 영희 씨 "])
+    choices = cli.speaker_choices_from_args(args)
+    assert choices.excluded == {2, 3} and choices.names == {1: "철수", 2: "영희 씨"}
+
+
+@pytest.mark.parametrize("argv", [["--exclude-speaker", "0"], ["--exclude-speaker", "가"], ["--speaker-name", "철수"],
+                                  ["--speaker-name", "1="], ["--speaker-labels", "name"]])
+def test_bad_speaker_flags_rejected(argv):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["rebuild", "x.json", *argv])
+
+
+def test_rebuild_with_speakers(tmp_path, capsys):
+    source = diarized_transcript(tmp_path)
+    out = tmp_path / "a.srt"
+    assert cli.main(["rebuild", str(source), "-o", str(out)]) == 0
+    err = capsys.readouterr().err
+    # 화자 목록 (누가 누구인지), 효과음 자리의 글을 뺀 것을 알려 준다
+    assert "화자 3명" in err and '화자1: 말한 시간 0:01, 낱말 2개 "안녕 반가워"' in err
+    assert '말소리가 없는 곳(배경음악·효과음)에 적힌 글 1개를 뺐습니다: "됐다"' in err
+    assert "--exclude-speaker" in err
+    assert srt_texts(out) == ["안녕 반가워", "나도 반가워", "Are you alive?"]
+
+    out = tmp_path / "b.srt"
+    assert cli.main(["rebuild", str(source), "-o", str(out), "--exclude-speaker", "3", "--speaker-labels", "prefix",
+                     "--speaker-name", "1=철수"]) == 0
+    err = capsys.readouterr().err
+    assert "화자3: 말한 시간 0:01, 낱말 3개" in err and "자막에서 뺌" in err
+    assert srt_texts(out) == ["[철수] 안녕 반가워", "[화자2] 나도 반가워"]
+
+    out = tmp_path / "c.srt"
+    assert cli.main(["rebuild", str(source), "-o", str(out), "--dash", "--exclude-speaker", "3",
+                     "--exclude-speaker", "7"]) == 0
+    assert "이 파일에 없는 화자 번호입니다: 7" in capsys.readouterr().err
+    assert srt_texts(out) == ["- 안녕 반가워\n- 나도 반가워"]
+
+
+def test_speaker_options_without_diarization_are_explained(tmp_path, capsys):
+    source = saved_transcript(tmp_path)
+    assert cli.main(["rebuild", str(source), "--exclude-speaker", "1", "-o", str(tmp_path / "a.srt")]) == 0
+    assert "화자 구분 결과가 없어서" in capsys.readouterr().err
+    assert cli.main(["rebuild", str(source), "-o", str(tmp_path / "b.srt")]) == 0
+    assert "화자" not in capsys.readouterr().err  # 화자 옵션을 쓰지 않으면 말하지 않는다
+
+
+def test_transcribe_speakers_flag(tmp_path, monkeypatch, capsys):
+    media = tmp_path / "a.mp4"
+    media.write_bytes(b"")
+    seen = {}
+
+    def fake_transcribe(request, on_event=None):
+        seen["request"] = request
+        return Transcript.from_dict(json.loads(diarized_transcript(tmp_path).read_text(encoding="utf-8")))
+
+    monkeypatch.setattr(cli, "transcribe", fake_transcribe)
+    assert cli.main(["transcribe", str(media), "--speakers", "--exclude-speaker", "3"]) == 0
+    assert seen["request"].recognition.diarize is True and seen["request"].relisten is True
+    err = capsys.readouterr().err
+    assert "토큰이 필요합니다" in err  # 저장한 토큰이 없을 때 알려 준다 (그래도 받아 둔 모델로 시도)
+    assert srt_texts(tmp_path / "a.srt") == ["안녕 반가워", "나도 반가워"]
+    assert cli.main(["transcribe", str(media), "--no-relisten", "-o", str(tmp_path / "b.srt")]) == 0
+    assert seen["request"].recognition.diarize is False and seen["request"].relisten is False
+
+
+def test_interview_preset_turns_on_speakers(tmp_path, monkeypatch, capsys):
+    from clipcaption.engine import presets
+
+    interview = presets.get_preset("인터뷰·대화")
+    assert interview.recognition.diarize and interview.cues.speaker_dash and interview.cues.speaker_split
+    assert cli.main(["preset", "show", "인터뷰·대화"]) == 0
+    out = capsys.readouterr().out
+    assert "화자 구분: 켜기" in out and "대시 표시 (대화): 켜기" in out
+    media = tmp_path / "a.mp4"
+    media.write_bytes(b"")
+    seen = {}
+    monkeypatch.setattr(cli, "transcribe", lambda request, on_event=None: seen.setdefault("r", request) and
+                        Transcript("ko", []))
+    assert cli.main(["transcribe", str(media), "--preset", "인터뷰·대화", "--no-speakers"]) == 0
+    assert seen["r"].recognition.diarize is False  # 프리셋에서 켠 것을 끌 수 있다
+
+
+def test_progress_printer_stage5_events():
+    stream = io.StringIO()
+    printer = cli.ProgressPrinter(stream=stream)
+    printer({"event": "stage", "stage": "relisten"})
+    printer({"event": "stage", "stage": "diarize"})
+    printer({"event": "warning", "code": "diarize_unavailable", "reason": "terms", "message": "403"})
+    printer({"event": "warning", "code": "gpu_fallback", "stage": "diarize", "device": "mps", "message": "x"})
+    printer({"event": "info", "language": "ko", "device": "mps", "aligned": True, "speakers": 2})
+    text = stream.getvalue()
+    assert "빠진 말 다시 듣는 중" in text and "화자 구분 중" in text
+    assert "약관" in text and "화자 없이 만듭니다" in text
+    assert "화자 구분을(를) 그래픽카드로 하지 못해" in text
+    assert "화자 구분: 2명" in text

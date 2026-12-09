@@ -7,6 +7,7 @@ AI 는 엔진 전용 가상환경의 파이썬으로 따로 실행한다 (worker
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -17,7 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from clipcaption.common import paths
-from clipcaption.engine import accel, audio
+from clipcaption.common.secrets import SecretStoreError
+from clipcaption.engine import accel, audio, hf_token
 from clipcaption.engine.envs import EngineEnv, EngineEnvError, get_env
 from clipcaption.engine.options import RecognitionOptions
 from clipcaption.engine.process import hidden_window_flags
@@ -46,7 +48,9 @@ class TranscribeRequest:
     end: float | None = None
     # auto: 컴퓨터에 맞춰 자동 (engine/accel.py, SPEC.md 3장 — 사용자가 고르는 화면 없음). cpu/cuda/mps 는 개발·시험용
     device: str = "auto"
-    recognition: RecognitionOptions = RecognitionOptions()  # 고급 옵션: 음성 감지 민감도, 인식 힌트
+    recognition: RecognitionOptions = RecognitionOptions()  # 화자 구분, 고급 옵션(음성 감지 민감도, 인식 힌트)
+    # 빠진 말 다시 듣기 (SPEC.md 3장 — 5단계, 늘 켜짐). 끄는 것은 시험·자동 테스트용
+    relisten: bool = True
 
 
 def worker_script(engine: str) -> Path:
@@ -77,7 +81,15 @@ def usable_plan(plan: accel.RunPlan, env: EngineEnv) -> accel.RunPlan:
     return plan
 
 
-def run_worker(env: EngineEnv, job: dict, job_dir: Path, on_event: EventCallback | None = None) -> dict:
+def worker_env(secret_env: dict[str, str] | None = None) -> dict[str, str] | None:
+    """AI 작업 프로세스의 환경 변수. 비밀(토큰)은 요청 파일이 아니라 여기로만 넘긴다 (파일·로그에 남지 않게)."""
+    if not secret_env:
+        return None  # 앱과 같은 환경
+    return {**os.environ, **secret_env}
+
+
+def run_worker(env: EngineEnv, job: dict, job_dir: Path, on_event: EventCallback | None = None,
+               secret_env: dict[str, str] | None = None) -> dict:
     """AI 작업 프로세스를 실행하고 결과 JSON(dict)을 돌려준다."""
     request_file = job_dir / "request.json"
     output_file = job_dir / "result.json"
@@ -93,6 +105,7 @@ def run_worker(env: EngineEnv, job: dict, job_dir: Path, on_event: EventCallback
         encoding="utf-8",
         errors="replace",
         creationflags=hidden_window_flags(),
+        env=worker_env(secret_env),
     )
     log_tail: deque[str] = deque(maxlen=40)
 
@@ -139,7 +152,18 @@ def recognition_job(recognition: RecognitionOptions) -> dict:
         "vad_onset": onset,
         "vad_offset": offset,
         "initial_prompt": recognition.hint or None,
+        "diarize": recognition.diarize,
     }
+
+
+def diarize_token(on_event: EventCallback | None = None) -> str | None:
+    """화자 구분에 쓸 Hugging Face 토큰 (보안 저장소). 없으면 None — 모델을 이미 받아 두었으면 토큰 없이도 된다."""
+    try:
+        return hf_token.load_token()
+    except SecretStoreError as error:
+        if on_event:
+            on_event({"event": "note", "message": f"저장된 Hugging Face 토큰을 읽지 못했습니다: {error}"})
+        return None
 
 
 def transcribe(request: TranscribeRequest, on_event: EventCallback | None = None) -> Transcript:
@@ -164,8 +188,10 @@ def transcribe(request: TranscribeRequest, on_event: EventCallback | None = None
             "models_dir": str(paths.models_dir()),
             **plan.job_fields(),
             **recognition_job(request.recognition),
+            "relisten": request.relisten,
         }
-        data = run_worker(env, job, job_dir, on_event)
+        token = diarize_token(on_event) if request.recognition.diarize else None
+        data = run_worker(env, job, job_dir, on_event, {"HF_TOKEN": token} if token else None)
     except audio.AudioError as error:
         raise TranscribeError(str(error)) from None
     except EngineEnvError as error:

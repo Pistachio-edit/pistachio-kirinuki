@@ -98,7 +98,18 @@ def test_nvidia_batch_size_follows_memory(memory, batch):
 def test_job_fields_for_worker():
     plan = accel.choose_plan(windows(RTX_4070))
     assert plan.job_fields() == {"device": "cuda", "device_index": 0, "compute_type": "float16",
-                                 "vad_device": "cuda", "align_device": "cuda", "batch_size": 16}
+                                 "vad_device": "cuda", "align_device": "cuda", "diarize_device": "cuda",
+                                 "batch_size": 16}
+
+
+def test_diarize_device_per_computer():
+    """화자 구분 장치 (5단계): NVIDIA·Mac 은 그래픽카드 (Mac 은 CPU 와 결과가 같고 6배 빠름), 나머지는 CPU"""
+    assert accel.choose_plan(windows(RTX_4070)).diarize_device == "cuda"
+    assert accel.choose_plan(windows()).diarize_device == "cpu"
+    mac = accel.choose_plan(Hardware(os="mac", arch="arm64", apple_silicon=True))
+    assert mac.diarize_device == accel.MAC_DIARIZE_DEVICE == "mps"
+    assert accel.forced_plan("cpu").diarize_device == "cpu"
+    assert accel.forced_plan("cuda").diarize_device == "cuda"
 
 
 def test_forced_plans_for_development():

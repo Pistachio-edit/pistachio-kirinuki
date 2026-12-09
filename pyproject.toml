@@ -8,6 +8,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.165.2",
+    "keyring>=25.7.0",
     "uvicorn>=0.55.0",
     "websockets>=17.4",
 ]

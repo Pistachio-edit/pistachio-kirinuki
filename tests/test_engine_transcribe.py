@@ -278,7 +278,8 @@ def test_worker_finds_speech_chunks_like_whisperx():
         _vad_params = {"vad_onset": 0.5, "vad_offset": 0.363}
 
     model = FakeModel()
-    chunks = worker.find_speech_chunks(model, [0.0] * 16000)
+    chunks, curve = worker.find_speech_chunks(model, [0.0] * 16000)
+    assert curve is None  # 점수 모양이 아니면 말소리 확률 없이 계속한다
     assert [c["start"] for c in chunks] == [0.0, 20.0]
     assert model.vad_model.calls == [("detect", 16000), ("merge", "found", 30, 0.5, 0.363)]
     assert worker.clean_turns(worker.speech_turns(chunks)) == [[0.0, 2.0], [3.0, 9.0], [20.0, 25.0]]
@@ -380,9 +381,10 @@ def test_transcript_removes_broken_characters():
 def test_recognition_options_reach_worker_request():
     from clipcaption.engine.options import RecognitionOptions
 
-    assert tr.recognition_job(RecognitionOptions()) == {"vad_onset": 0.5, "vad_offset": 0.363, "initial_prompt": None}
-    job = tr.recognition_job(RecognitionOptions(speech_sensitivity="high", hint="공포 게임"))
-    assert job == {"vad_onset": 0.35, "vad_offset": 0.25, "initial_prompt": "공포 게임"}
+    assert tr.recognition_job(RecognitionOptions()) == {"vad_onset": 0.5, "vad_offset": 0.363, "initial_prompt": None,
+                                                        "diarize": False}
+    job = tr.recognition_job(RecognitionOptions(speech_sensitivity="high", hint="공포 게임", diarize=True))
+    assert job == {"vad_onset": 0.35, "vad_offset": 0.25, "initial_prompt": "공포 게임", "diarize": True}
 
 
 def test_worker_reads_recognition_settings():
@@ -422,9 +424,10 @@ def test_transcribe_sends_recognition_options_and_records_them(fake_engine, tmp_
     seen = {}
     real_run_worker = tr.run_worker
 
-    def spy(env, job, job_dir, on_event=None):
+    def spy(env, job, job_dir, on_event=None, secret_env=None):
         seen.update(job)
-        return real_run_worker(env, job, job_dir, on_event)
+        seen["secret_env"] = secret_env
+        return real_run_worker(env, job, job_dir, on_event, secret_env)
 
     monkeypatch.setattr(tr, "run_worker", spy)
     wav = make_tone_wav(tmp_path / "a.wav", 2.0)
@@ -443,9 +446,10 @@ def spy_on_worker(monkeypatch) -> dict:
     seen = {}
     real_run_worker = tr.run_worker
 
-    def spy(env, job, job_dir, on_event=None):
+    def spy(env, job, job_dir, on_event=None, secret_env=None):
         seen.update(job)
-        return real_run_worker(env, job, job_dir, on_event)
+        seen["secret_env"] = secret_env
+        return real_run_worker(env, job, job_dir, on_event, secret_env)
 
     monkeypatch.setattr(tr, "run_worker", spy)
     return seen
@@ -585,12 +589,13 @@ def test_worker_retries_recognition_on_cpu_when_gpu_fails(monkeypatch, capsys):
         return [{"start": 0.0, "end": 1.0, "text": "말", "words": []}], "ko"
 
     monkeypatch.setattr(worker, "load_asr_model", load)
-    monkeypatch.setattr(worker, "find_speech_chunks", lambda model, audio: [{"start": 0.0, "end": 1.0, "segments": []}])
+    monkeypatch.setattr(worker, "find_speech_chunks",
+                        lambda model, audio: ([{"start": 0.0, "end": 1.0, "segments": []}], None))
     monkeypatch.setattr(worker, "transcribe_chunks", transcribe)
     monkeypatch.setattr(worker, "release_gpu_memory", lambda: None)
     devices = worker.Devices(asr="cuda", compute_type="float16", vad="cuda", align="cuda", batch_size=16)
     settings = worker.asr_settings({})
-    chunks, segments, language = worker.recognize(None, {}, devices, settings, "audio", None, "transcribe")
+    chunks, segments, language, curve = worker.recognize(None, {}, devices, settings, "audio", None, "transcribe")
     assert loaded == [("cuda", "cuda"), ("cpu", "cpu")]
     assert segments[0]["text"] == "말" and language == "ko"
     assert devices.align == "cuda"  # 단어 정렬은 따로 해 본다
@@ -667,10 +672,11 @@ def test_worker_run_translation(monkeypatch, tmp_path, capsys, source, aligned):
     monkeypatch.setattr(worker, "read_wav", lambda path: "audio")
     monkeypatch.setattr(worker, "download_asr_model", lambda model: None)
     segments = [{"start": 1.0, "end": 2.0, "text": "Hello", "words": [{"word": "Hello", "start": 1.0, "end": 2.0}]}]
-    monkeypatch.setattr(worker, "recognize", lambda *a: ([{"start": 0.0, "end": 3.0, "segments": [(1.0, 2.0)]}],
-                                                         segments, source))
+    monkeypatch.setattr(worker, "recognize", lambda *a, **k: ([{"start": 0.0, "end": 3.0, "segments": [(1.0, 2.0)]}],
+                                                              segments, source, None))
     monkeypatch.setattr(worker, "has_align_model", lambda language: True)
-    monkeypatch.setattr(worker, "align_segments", lambda whisperx, segs, audio, language, devices: (segs, True, None))
+    monkeypatch.setattr(worker, "align_segments", lambda whisperx, segs, audio, language, devices, *a: (segs, True, None))
+    monkeypatch.setattr(worker, "relisten", lambda *a: pytest.fail("번역에서는 다시 듣지 않는다"))
     out = tmp_path / "out.json"
     worker.run({"audio": "a.wav", "output": str(out), "model": "large-v3", "models_dir": str(tmp_path),
                 "language": source, "task": "translate", "device": "cpu"})
@@ -727,3 +733,281 @@ def test_worker_download_asr_model_uses_cache_first(monkeypatch, capsys):
     assert calls == [True, False]
     assert [e["stage"] for e in worker_events(capsys) if e["event"] == "stage"] == ["download_model"]
 
+
+
+# ── 5단계: 다시 듣기, 말소리 확률, 화자 구분 (작업 프로세스) ──
+
+
+def test_worker_relisten_regions_are_speech_without_words():
+    """다시 들을 곳 = 말소리 구간에서 받아 적은 단어(앞뒤 0.25초)가 덮지 않는 부분"""
+    worker = load_worker("whisperx")
+    segments = [{"text": "가자 가자", "words": [{"word": "가자", "start": 1.0, "end": 1.4, "score": 0.9},
+                                              {"word": "가자", "start": 1.5, "end": 1.9, "score": 0.9}]}]
+    speech = [[0.0, 3.0], [5.0, 5.2], [8.0, 9.0]]
+    # 0~0.75 빈 곳, 2.15~3.0 빈 곳, 5.0~5.2 는 너무 짧음(0.3초 미만), 8~9 전체
+    assert worker.relisten_regions(segments, speech) == [(0.0, 0.75), (2.15, 3.0), (8.0, 9.0)]
+    assert worker.relisten_regions([], []) == []
+
+
+def test_worker_relisten_regions_include_suspect_segments():
+    """시간이 의심스러운 문장(정렬 실패로 단어가 몰림)의 단어는 받아 적은 것으로 치지 않는다 → 그 자리도 다시 듣는다"""
+    worker = load_worker("whisperx")
+    suspect = {"text": "아 그래?", "words": [{"word": "아", "start": 1.30, "end": 1.32, "score": 0.02},
+                                            {"word": "그래?", "start": 1.32, "end": 1.40, "score": 0.03}]}
+    assert worker.is_suspect(suspect)
+    assert worker.relisten_regions([suspect], [[1.0, 2.0]]) == [(1.0, 2.0)]
+
+
+def test_worker_relisten_regions_join_close_gaps():
+    worker = load_worker("whisperx")
+    # 0~1 과 1.2~2 사이(0.2초)에 받아 적은 말이 없으면 한 번에 듣는다
+    assert worker.relisten_regions([], [[0.0, 1.0], [1.2, 2.0]]) == [(0.0, 2.0)]
+    word = {"text": "응", "words": [{"word": "응", "start": 1.05, "end": 1.1, "score": 0.9}]}
+    # 사이에 받아 적은 말이 있으면 따로
+    assert worker.relisten_regions([word], [[0.0, 1.0], [1.2, 2.0]]) == [(0.0, 0.8), (1.35, 2.0)]
+
+
+def test_worker_align_windows_share_region_between_candidates():
+    worker = load_worker("whisperx")
+    regions = [(10.0, 12.0), (30.0, 45.0)]
+    candidates = [{"start": 10.1, "end": 10.9}, {"start": 11.2, "end": 11.8},  # 짧은 구간의 두 후보
+                  {"start": 38.0, "end": 39.0}]  # 긴 구간: 표시한 시간 앞뒤 1초 안
+    windows = worker.align_windows(candidates, regions, duration=60.0)
+    assert windows[0] == (9.8, 11.05) and windows[1] == (11.05, 12.2)
+    assert windows[2] == (37.0, 40.0)
+
+
+def test_worker_clean_segments_keeps_speech_prob_and_candidates():
+    worker = load_worker("whisperx")
+    raw = [{"start": 1.0, "end": 2.0, "text": "와우", "vad": 0.8, "relisten": True, "avg_logprob": -0.3,
+            "no_speech_prob": 0.1, "compression_ratio": 1.2,
+            "words": [{"word": "와우", "start": 1.0, "end": 1.5, "score": 0.7, "vad": 0.8}]}]
+    cleaned = worker.clean_segments(raw)[0]
+    assert cleaned["vad"] == 0.8 and cleaned["relisten"] is True and cleaned["avg_logprob"] == -0.3
+    assert cleaned["words"][0]["vad"] == 0.8
+    plain = worker.clean_segments([{"start": 1.0, "end": 2.0, "text": "가", "words": []}])[0]
+    assert "relisten" not in plain and "vad" not in plain and "avg_logprob" not in plain
+
+
+class Boom(Exception):
+    def __init__(self, status=None):
+        from types import SimpleNamespace as NS
+
+        super().__init__("boom")
+        self.response = NS(status_code=status) if status else None
+
+
+def test_worker_diarize_problem_reasons():
+    worker = load_worker("whisperx")
+    assert worker.diarize_problem(Boom(), None) == "token"
+    assert worker.diarize_problem(Boom(401), "hf_x") == "token"
+    assert worker.diarize_problem(Boom(403), "hf_x") == "terms"
+    gated = type("GatedRepoError", (Exception,), {})
+    assert worker.diarize_problem(gated("gated"), "hf_x") == "terms"
+    assert worker.diarize_problem(OSError("network"), "hf_x") == "download"
+
+
+def test_worker_prepare_diarization_failure_is_a_warning(monkeypatch, capsys):
+    """화자 구분 모델을 받지 못하면 이유를 알리고 화자 없이 계속한다 (자막은 만든다)"""
+    import types
+
+    worker = load_worker("whisperx")
+
+    def snapshot_download(repo, token=None, local_files_only=False):
+        raise Boom(403)
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", types.SimpleNamespace(snapshot_download=snapshot_download))
+    assert worker.prepare_diarization("hf_x") is None
+    warning = [e for e in worker_events(capsys) if e["event"] == "warning"]
+    assert warning[0]["code"] == "diarize_unavailable" and warning[0]["reason"] == "terms"
+
+
+def fake_run_setup(monkeypatch, tmp_path, diarize_result=None):
+    """worker.run 을 AI 없이 돌리기 위한 가짜들. 기록: calls"""
+    import importlib.metadata
+    import types
+
+    worker = load_worker("whisperx")
+    calls = {}
+    monkeypatch.setitem(sys.modules, "whisperx", types.SimpleNamespace())
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "0")
+    monkeypatch.setattr(worker, "prepare_environment", lambda models_dir: None)
+    monkeypatch.setattr(worker, "read_wav", lambda path: [0.0] * 16000 * 10)
+    monkeypatch.setattr(worker, "download_asr_model", lambda model: None)
+    monkeypatch.setattr(worker, "release_gpu_memory", lambda: None)
+    segments = [{"start": 1.0, "end": 2.0, "text": "가자", "words": [{"word": "가자", "start": 1.0, "end": 1.5, "score": 0.9}]}]
+    monkeypatch.setattr(worker, "recognize", lambda *a, **k: ([{"start": 0.0, "end": 9.0, "segments": [(0.5, 2.0), (4.0, 5.0)]}],
+                                                              [dict(s) for s in segments], "ko", None))
+    monkeypatch.setattr(worker, "has_align_model", lambda language: True)
+    monkeypatch.setattr(worker, "align_segments", lambda whisperx, segs, audio, language, devices, *a: (segs, True, None))
+
+    def relisten(whisperx, request, devices, settings, audio, language, segs, speech, cache, curve=None):
+        calls["relisten_speech"] = speech
+        return [{"start": 4.1, "end": 4.6, "text": "와우", "relisten": True, "no_speech_prob": 0.1,
+                 "words": [{"word": "와우", "start": 4.1, "end": 4.6, "score": 0.8}]}]
+
+    monkeypatch.setattr(worker, "relisten", relisten)
+
+    def prepare(token):
+        calls["token"] = token
+        return "/models/diarize"
+
+    monkeypatch.setattr(worker, "prepare_diarization", prepare)
+    monkeypatch.setattr(worker, "diarize", lambda path, audio, devices: diarize_result or [[0.9, 5.0, "SPEAKER_00"]])
+    return worker, calls
+
+
+def test_worker_run_relistens_and_diarizes(monkeypatch, tmp_path, capsys):
+    worker, calls = fake_run_setup(monkeypatch, tmp_path)
+    monkeypatch.setenv("HF_TOKEN", "hf_secret_for_test")
+    out = tmp_path / "out.json"
+    worker.run({"audio": "a.wav", "output": str(out), "model": "large-v3", "models_dir": str(tmp_path),
+                "language": "ko", "device": "cpu", "diarize": True})
+    import os
+
+    assert calls["token"] == "hf_secret_for_test"
+    assert "HF_TOKEN" not in os.environ  # 꺼낸 뒤 지운다 (다른 곳에 쓰이지 않게)
+    assert calls["relisten_speech"] == [[0.5, 2.0], [4.0, 5.0]]
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert "hf_secret_for_test" not in out.read_text(encoding="utf-8")
+    assert [s["text"] for s in result["segments"]] == ["가자", "와우"] and result["segments"][1]["relisten"]
+    assert result["speaker_turns"] == [[0.9, 5.0, "SPEAKER_00"]]
+    assert result["devices"]["diarize"] == "cpu" and result["settings"]["relisten"] is True
+    info = [e for e in worker_events(capsys) if e["event"] == "info"][0]
+    assert info["relistened"] == 1 and info["speakers"] == 1
+
+
+def test_worker_run_without_diarize_or_relisten(monkeypatch, tmp_path):
+    worker, calls = fake_run_setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(worker, "prepare_diarization", lambda token: pytest.fail("화자 구분을 켜지 않음"))
+    monkeypatch.setattr(worker, "relisten", lambda *a: pytest.fail("다시 듣기를 끔"))
+    out = tmp_path / "out.json"
+    worker.run({"audio": "a.wav", "output": str(out), "model": "large-v3", "models_dir": str(tmp_path),
+                "language": "ko", "device": "cpu", "relisten": False})
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert "speaker_turns" not in result and "diarize" not in result["devices"]
+    assert result["settings"]["relisten"] is False
+
+
+def test_worker_run_diarize_failure_still_makes_subtitles(monkeypatch, tmp_path, capsys):
+    worker, calls = fake_run_setup(monkeypatch, tmp_path)
+
+    def broken(path, audio, devices):
+        raise RuntimeError("pyannote 문제")
+
+    monkeypatch.setattr(worker, "diarize", broken)
+    out = tmp_path / "out.json"
+    worker.run({"audio": "a.wav", "output": str(out), "model": "large-v3", "models_dir": str(tmp_path),
+                "language": "ko", "device": "cpu", "diarize": True})
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert "speaker_turns" not in result and result["segments"]
+    warning = [e for e in worker_events(capsys) if e["event"] == "warning"][0]
+    assert warning["code"] == "diarize_unavailable" and warning["reason"] == "failed"
+
+
+def test_worker_diarize_device(monkeypatch):
+    worker = load_worker("whisperx")
+    monkeypatch.setattr(worker, "device_problem", lambda device, asr=False: None)
+    assert worker.pick_devices({"device": "mps"}).diarize == "cpu"
+    assert worker.pick_devices({"device": "mps", "diarize_device": "mps"}).diarize == "mps"
+    monkeypatch.setattr(worker, "add_cuda_library_dirs", lambda: None)
+    assert worker.pick_devices({"device": "cuda"}).diarize == "cuda"
+
+
+@needs_ffmpeg
+def test_transcribe_sends_relisten_and_diarize(fake_engine, tmp_path, monkeypatch):
+    from clipcaption.engine import hf_token
+    from clipcaption.engine.options import RecognitionOptions
+
+    seen = spy_on_worker(monkeypatch)
+    wav = make_tone_wav(tmp_path / "a.wav", 1.0)
+    tr.transcribe(tr.TranscribeRequest(media=wav))
+    assert seen["relisten"] is True and seen["diarize"] is False and seen["secret_env"] is None
+    # 화자 구분을 켰지만 토큰이 없으면 토큰 없이 (받아 둔 모델이 있으면 된다)
+    tr.transcribe(tr.TranscribeRequest(media=wav, recognition=RecognitionOptions(diarize=True)))
+    assert seen["diarize"] is True and seen["secret_env"] is None
+    hf_token.save_token("hf_" + "x" * 34)
+    tr.transcribe(tr.TranscribeRequest(media=wav, recognition=RecognitionOptions(diarize=True), relisten=False))
+    assert seen["secret_env"] == {"HF_TOKEN": "hf_" + "x" * 34} and seen["relisten"] is False
+
+
+SPEECH_PROB_CHECK = textwrap.dedent(
+    """
+    import importlib.util, json, sys
+    import numpy as np
+    spec = importlib.util.spec_from_file_location("w", sys.argv[1])
+    w = importlib.util.module_from_spec(spec)
+    sys.modules["w"] = w
+    spec.loader.exec_module(w)
+
+    class Window:
+        start, duration, step = 0.0, 0.02, 0.02
+
+    class Found:  # pyannote 의 프레임별 점수 모양
+        sliding_window = Window()
+        data = np.array([[0.0]] * 50 + [[0.9]] * 50 + [[0.05]] * 50, dtype=np.float32)  # 0~1초 조용, 1~2초 말, 2~3초 효과음
+
+    curve = w.speech_curve(Found())
+    segments = [{"start": 1.2, "end": 1.6, "words": [{"start": 1.2, "end": 1.3}, {"start": None, "end": None}]},
+                {"start": 2.3, "end": 2.8, "words": [{"start": 2.3, "end": 2.8}]}]
+    w.add_speech_probs(segments, curve)
+    print(json.dumps({"curve_none": w.speech_curve("다른 모양") is None, "segments": segments,
+                      "short": w.max_speech_prob(curve, 1.5, 1.5)}))
+    """
+)
+
+
+@pytest.mark.skipif(not envs.WHISPERX.is_installed(), reason="WhisperX 환경이 설치되지 않음 (numpy 필요)")
+def test_worker_speech_probability_per_word(tmp_path):
+    """단어·문장마다 '말소리일 확률'(음성 구간 감지의 프레임 점수 중 가장 큰 값)을 적는다 — 엔진 환경에서 실행"""
+    script = tmp_path / "check.py"
+    script.write_text(SPEECH_PROB_CHECK, encoding="utf-8")
+    result = subprocess.run([str(envs.WHISPERX.python), "-I", "-X", "utf8", str(script), str(WORKER_PATH)],
+                            capture_output=True, text=True, encoding="utf-8", check=True)
+    data = json.loads(result.stdout)
+    assert data["curve_none"] is True
+    speech, effect = data["segments"]
+    assert speech["vad"] == pytest.approx(0.9) and speech["words"][0]["vad"] == pytest.approx(0.9)
+    assert speech["words"][1]["vad"] is None  # 시간이 없는 단어
+    assert effect["vad"] == pytest.approx(0.05)
+    assert data["short"] == pytest.approx(0.9)
+
+
+def test_worker_split_long_regions_at_quietest_point():
+    """긴 다시 듣기 구간은 말소리일 확률이 가장 낮은 곳에서 나눠 8초 이하로"""
+    worker = load_worker("whisperx")
+    times = [k * 0.5 for k in range(41)]  # 0~20초
+    probs = [0.9] * 41
+    probs[14] = 0.1  # 7초가 가장 조용함
+    probs[30] = 0.2  # 15초
+    pieces = worker.split_long_regions([(0.0, 20.0), (30.0, 33.0)], (times, probs))
+    assert pieces == [(0.0, 7.0), (7.0, 15.0), (15.0, 20.0), (30.0, 33.0)]
+    assert all(b - a <= worker.RELISTEN_WHOLE_REGION for a, b in pieces)
+    assert worker.split_long_regions([(0.0, 20.0)], None) == [(0.0, 20.0)]  # 확률을 모르면 그대로
+
+
+def test_worker_asks_language_of_long_relistened_speech():
+    """다시 들은 말 중 6음절 이상만 그 자리 소리의 언어를 Whisper 에게 묻고, 자막 언어일 확률을 적는다"""
+    worker = load_worker("whisperx")
+    asked = []
+
+    class FakeWhisper:
+        def detect_language(self, audio):
+            asked.append(len(audio))
+            return "en", 0.85, [("en", 0.85), ("ko", 0.004)]
+
+    class FakeModel:
+        model = FakeWhisper()
+
+    audio = [0.0] * (worker.SAMPLE_RATE * 50)
+    segments = [{"start": 34.8, "end": 39.4, "text": " 이 녀석의 소화 시스템이 껍질을"},
+                {"start": 40.0, "end": 40.3, "text": " 오!"},
+                {"start": None, "end": None, "text": " 시간이 없는 아주 긴 문장입니다"},
+                {"start": 41.0, "end": 43.0, "text": " 안녕히 계세요 여러분", "avg_logprob": -1.17},  # 어차피 빠짐
+                {"start": 44.0, "end": 46.0, "text": " 예에에에에에에에", "compression_ratio": 3.1}]
+    worker.add_language_probs(FakeModel(), audio, segments, "ko")
+    assert segments[0]["language_prob"] == 0.004
+    assert not any("language_prob" in s for s in segments[1:])
+    assert asked == [int((39.4 + worker.RELISTEN_PAD) * worker.SAMPLE_RATE) - int((34.8 - worker.RELISTEN_PAD) * worker.SAMPLE_RATE)]
+    worker.add_language_probs(FakeModel(), audio, segments[1:], None)  # 언어를 모르면 묻지 않음
+    assert len(asked) == 1

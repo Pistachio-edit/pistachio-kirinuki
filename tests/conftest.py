@@ -118,6 +118,40 @@ def isolated_settings(tmp_path, monkeypatch) -> Path:
     return folder
 
 
+class MemorySecrets:
+    """보안 저장소 대신 쓰는 메모리 저장소 (테스트가 진짜 키체인·자격 증명 관리자를 건드리지 않게)"""
+
+    def __init__(self) -> None:
+        self.values: dict[tuple[str, str], str] = {}
+        self.fail = False  # True 면 저장소를 쓸 수 없는 컴퓨터처럼
+
+    def _check(self) -> None:
+        if self.fail:
+            raise RuntimeError("locked")
+
+    def get_password(self, service: str, name: str) -> str | None:
+        self._check()
+        return self.values.get((service, name))
+
+    def set_password(self, service: str, name: str, value: str) -> None:
+        self._check()
+        self.values[(service, name)] = value
+
+    def delete_password(self, service: str, name: str) -> None:
+        self._check()
+        del self.values[(service, name)]
+
+
+@pytest.fixture(autouse=True)
+def memory_secrets(monkeypatch) -> MemorySecrets:
+    """모든 테스트: 비밀 정보(토큰)는 메모리에만 (common/secrets.py)"""
+    from clipcaption.common import secrets
+
+    store = MemorySecrets()
+    monkeypatch.setattr(secrets, "_keyring", lambda: store)
+    return store
+
+
 @pytest.fixture
 def data_dir(tmp_path, monkeypatch) -> Path:
     """이 프로그램의 저장 폴더를 임시 폴더로 바꾼다 (진짜 저장 폴더를 건드리지 않게)"""

@@ -8,13 +8,19 @@
 from __future__ import annotations
 
 import unicodedata
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 # 단어 사이에 띄어쓰기를 하지 않는 언어 (WhisperX 기준) — 글자 하나가 '단어'로 온다
 LANGUAGES_WITHOUT_SPACES = {"ja", "zh", "yue", "th", "lo", "my"}
 
 # 인식 결과 저장 파일(JSON)의 형식 번호. 모양을 바꾸면 올린다.
-TRANSCRIPT_FORMAT = 1
+# 1: 2~4단계. 2: 5단계 — 단어·문장의 말소리 확률(vad), 다시 듣기 후보(relisten), 화자 구분(speaker_turns).
+#    예전 프로그램이 2를 읽으면 다시 듣기 후보를 거르지 못해 지어낸 말까지 자막이 되므로 번호를 올렸다.
+#    새 프로그램은 1도 읽는다 (그 결과에는 말소리 확률·후보·화자가 없음).
+TRANSCRIPT_FORMAT = 2
+
+# Whisper 가 매긴 값 (다시 듣기 후보를 고를 때 쓴다 — engine/speechcheck.py)
+CONFIDENCE_KEYS = ("avg_logprob", "no_speech_prob", "compression_ratio", "language_prob")
 
 
 def clean_text(text: str) -> str:
@@ -29,6 +35,8 @@ class Word:
     start: float | None = None  # 정렬에 실패한 단어(숫자·기호 등)는 시간이 없을 수 있다
     end: float | None = None
     score: float | None = None  # AI 신뢰도 0~1 (불확실한 단어 표시용, 9단계)
+    # 이 단어 자리에서 '말소리일 확률'의 가장 큰 값 0~1 (음성 구간 감지 — 5단계). 모르면 None (예전 결과)
+    vad: float | None = None
 
     @property
     def has_time(self) -> bool:
@@ -41,6 +49,12 @@ class Segment:
     end: float | None
     text: str
     words: list[Word] = field(default_factory=list)
+    vad: float | None = None  # 문장 자리에서 말소리일 확률의 가장 큰 값 (모르면 None)
+    # 다시 듣기 후보인가 (5단계 — 말소리인데 받아 적지 못한 곳을 따로 다시 받아 적은 것). 쓸지는 speechcheck.py 가 정한다
+    relisten: bool = False
+    # Whisper 가 매긴 값 (다시 듣기 후보만): avg_logprob, no_speech_prob, compression_ratio,
+    # language_prob (그 자리 말소리가 자막 언어일 확률 — 긴 말만)
+    confidence: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -57,6 +71,13 @@ class Transcript:
     # 첫 영상 키프레임 시각(초) — Premiere 는 여기를 0초로 삼고 앞부분을 버린다 (SPEC.md 4.3).
     # 영상이 없으면 0, 모르면 None (2단계에서 저장한 결과 등). build_cues(cut_front=…) 로 Premiere용 자막을 만든다
     keyframe_offset: float | None = None
+    # 화자 구분 결과 [(시작, 끝, "SPEAKER_00"), …] — 시간 순서, 겹침 없음. 화자 구분을 하지 않았으면 None (5단계)
+    speaker_turns: list[tuple[float, float, str]] | None = None
+
+    @property
+    def diarized(self) -> bool:
+        """화자 구분을 한 결과인가"""
+        return self.speaker_turns is not None
 
     @property
     def translated(self) -> bool:
@@ -74,15 +95,15 @@ class Transcript:
             return None if value is None else round(value + offset, 3)
 
         segments = [
-            Segment(
-                start=add(s.start), end=add(s.end), text=s.text,
-                words=[Word(w.text, add(w.start), add(w.end), w.score) for w in s.words],
-            )
+            replace(s, start=add(s.start), end=add(s.end),
+                    words=[replace(w, start=add(w.start), end=add(w.end)) for w in s.words],
+                    confidence=dict(s.confidence))
             for s in self.segments
         ]
         speech = [(add(a), add(b)) for a, b in self.speech]
+        turns = None if self.speaker_turns is None else [(add(a), add(b), who) for a, b, who in self.speaker_turns]
         return Transcript(self.language, segments, self.engine, self.model, self.aligned, dict(self.info), speech,
-                          self.keyframe_offset)
+                          self.keyframe_offset, turns)
 
     # ── 저장·불러오기: 인식 결과를 저장해 두면 AI 를 다시 돌리지 않고 옵션만 바꿔 자막을 다시 만든다 ──
 
@@ -99,8 +120,9 @@ class Transcript:
         segments = [
             Segment(
                 start=s.get("start"), end=s.get("end"), text=str(s.get("text", "")),
-                words=[Word(str(w.get("text", "")), w.get("start"), w.get("end"), w.get("score"))
+                words=[Word(str(w.get("text", "")), w.get("start"), w.get("end"), w.get("score"), w.get("vad"))
                        for w in s.get("words", [])],
+                vad=s.get("vad"), relisten=bool(s.get("relisten")), confidence=dict(s.get("confidence") or {}),
             )
             for s in data["segments"]
         ]
@@ -109,6 +131,7 @@ class Transcript:
             model=data.get("model", ""), aligned=bool(data.get("aligned")), info=dict(data.get("info") or {}),
             speech=[(float(a), float(b)) for a, b in data.get("speech", [])],
             keyframe_offset=None if data.get("keyframe_offset") is None else float(data["keyframe_offset"]),
+            speaker_turns=_turns(data.get("speaker_turns")),
         )
 
     @classmethod
@@ -117,9 +140,11 @@ class Transcript:
             Segment(
                 start=s.get("start"), end=s.get("end"), text=clean_text(s.get("text", "")),
                 words=[
-                    Word(clean_text(w.get("word", "")), w.get("start"), w.get("end"), w.get("score"))
+                    Word(clean_text(w.get("word", "")), w.get("start"), w.get("end"), w.get("score"), w.get("vad"))
                     for w in s.get("words", [])
                 ],
+                vad=s.get("vad"), relisten=bool(s.get("relisten")),
+                confidence={k: s[k] for k in CONFIDENCE_KEYS if s.get(k) is not None},
             )
             for s in data.get("segments", [])
         ]
@@ -130,4 +155,12 @@ class Transcript:
         return cls(
             language=data.get("language"), segments=segments, engine=data.get("engine", ""),
             model=data.get("model", ""), aligned=bool(data.get("aligned")), info=info, speech=speech,
+            speaker_turns=_turns(data.get("speaker_turns")),
         )
+
+
+def _turns(data) -> list[tuple[float, float, str]] | None:
+    """화자 구분 결과 읽기 (없으면 None — 화자 구분을 하지 않음)"""
+    if data is None:
+        return None
+    return sorted((float(a), float(b), str(who)) for a, b, who in data)

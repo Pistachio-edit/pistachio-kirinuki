@@ -88,6 +88,8 @@ class RunPlan:
     env_extra: str | None = None  # 자막 AI 환경을 설치할 때 고를 부품 묶음 (env_definitions/whisperx: "cuda")
     note: str = ""  # CPU 로 도는 이유 등 덧붙일 안내 (없으면 "")
     gpu: Gpu | None = None
+    # 화자 구분(pyannote): NVIDIA 는 cuda, Mac 은 mps (MAC_DIARIZE_DEVICE), 그 밖은 cpu
+    diarize_device: str = "cpu"
 
     def job_fields(self) -> dict:
         """작업 프로세스 요청에 넣을 값 (workers/whisperx_worker.py 가 읽는다)"""
@@ -97,6 +99,7 @@ class RunPlan:
             "compute_type": self.compute_type,
             "vad_device": self.vad_device,
             "align_device": self.align_device,
+            "diarize_device": self.diarize_device,
             "batch_size": self.batch_size,
         }
 
@@ -140,11 +143,17 @@ def cpu_plan(note: str = "") -> RunPlan:
     )
 
 
+# 화자 구분을 Mac 에서 할 장치. 5단계에서 테스트 영상(8분 16초)으로 비교: 그래픽카드(mps)와 CPU 결과가 완전히 같고
+# 3분 50초 → 36초 (SPEC.md 3장). 그래픽카드에서 실패하면 작업 프로세스가 CPU 로 다시 한다.
+MAC_DIARIZE_DEVICE = "mps"
+
+
 def mac_plan(chip: str, gpu: Gpu | None = None) -> RunPlan:
     # 받아 적기·말소리 찾기는 그래픽카드(MPS): CPU 와 결과가 완전히 같음. 단어 시간 맞추기는 CPU (위 설명)
     return RunPlan(
         key="mac-mps", asr_device="mps", compute_type="float32", vad_device="mps", align_device="cpu",
         batch_size=MAC_BATCH_SIZE, accelerated=True, label=f"그래픽카드 가속 ({chip})", gpu=gpu,
+        diarize_device=MAC_DIARIZE_DEVICE,
     )
 
 
@@ -165,7 +174,7 @@ def choose_plan(hardware: Hardware) -> RunPlan:
             key="nvidia-cuda", asr_device="cuda", compute_type="float16", vad_device="cuda", align_device="cuda",
             batch_size=nvidia_batch_size(best.memory_mb), accelerated=True,
             label=f"그래픽카드 가속 ({best.name})", device_index=best.index or 0,
-            env_extra="cuda" if hardware.os == "windows" else None, gpu=best,
+            env_extra="cuda" if hardware.os == "windows" else None, gpu=best, diarize_device="cuda",
         )
     if nvidia:
         return cpu_plan(nvidia_problem(nvidia[0]) or "")
@@ -322,5 +331,6 @@ def forced_plan(device: str) -> RunPlan:
     if device == "cuda":
         return RunPlan(key="nvidia-cuda", asr_device="cuda", compute_type="float16", vad_device="cuda",
                        align_device="cuda", batch_size=nvidia_batch_size(None), accelerated=True,
-                       label="그래픽카드 가속 (NVIDIA, 직접 지정)", env_extra="cuda" if sys.platform == "win32" else None)
+                       label="그래픽카드 가속 (NVIDIA, 직접 지정)", env_extra="cuda" if sys.platform == "win32" else None,
+                       diarize_device="cuda")
     return current_plan()

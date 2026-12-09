@@ -48,7 +48,8 @@ SPEC.md 2장의 "권장 기술 스택"을 그대로 확정했다. 아래 "단계
 | 실행 방식 (4단계) | `engine/accel.py` 가 컴퓨터를 살펴 자동으로 고른다 (SPEC.md 3장 표). Mac: 받아 적기·말소리 찾기는 Mac 그래픽카드(CTranslate2·torch 의 MPS), 단어 정렬은 CPU. Windows + NVIDIA: 모두 CUDA. 그 밖: CPU. 그래픽카드가 실패하면 작업 프로세스가 그 단계를 CPU 로 다시 한다 |
 | 부품 묶음 (4단계) | `env_definitions/whisperx/pyproject.toml` 의 `cpu` / `cuda` (함께 못 고름, 안 고르면 `cpu` 와 같음). `cuda` 는 Windows 에서 torch·torchaudio·torchvision 을 `download.pytorch.org/whl/cu128` (CUDA 12.8) 것으로 받는다. CTranslate2 는 그 torch 에 든 cuBLAS·cuDNN 을 같이 쓴다 (작업 프로세스가 torch 의 lib 폴더를 DLL 찾는 곳에 넣음). 설치 표시(`.installed.json`)에 고른 묶음을 적어, 그래픽카드가 바뀌면 다시 받아야 함을 안다 |
 | WhisperX 모델 | 음성 인식: Whisper **large-v3** 하나 (`Systran/faster-whisper-large-v3`, SPEC.md 3장 — 고르는 옵션 없음). 단어 정렬: WhisperX 기본값 (한국어 `kresnik/wav2vec2-large-xlsr-korean`). 정렬 모델이 없는 언어는 Whisper 자체 단어 시간으로 자막을 만든다. 음성 구간 감지(VAD) 모델은 WhisperX 안에 들어 있어 따로 받지 않음 |
-| WhisperX 처리 순서 | ① WhisperX 음성 구간 감지(pyannote)로 30초 이하 묶음 → ② faster-whisper `BatchedInferencePipeline` 으로 묶음들을 한꺼번에 인식, **시간 표시 켬**(`without_timestamps=False`, `word_timestamps=True`) → ③ 문장마다 그 시간 안에서만 `whisperx.align`(wav2vec2). WhisperX 기본(시간 표시 끔 + 30초 묶음 전체 정렬)은 게임 소리가 많은 영상에서 자막이 수 초~13초 어긋나서 바꿈 (SPEC.md 3장 "2단계 확인") |
+| WhisperX 처리 순서 | ① WhisperX 음성 구간 감지(pyannote)로 30초 이하 묶음 → ② faster-whisper `BatchedInferencePipeline` 으로 묶음들을 한꺼번에 인식, **시간 표시 켬**(`without_timestamps=False`, `word_timestamps=True`) → ③ 문장마다 그 시간 안에서만 `whisperx.align`(wav2vec2). WhisperX 기본(시간 표시 끔 + 30초 묶음 전체 정렬)은 게임 소리가 많은 영상에서 자막이 수 초~13초 어긋나서 바꿈 (SPEC.md 3장 "2단계 확인") → ④ (5단계) 말소리 구간인데 받아 적은 말이 없는 곳을 따로 다시 받아 적어 '후보'로 → ⑤ (5단계, 켰을 때) pyannote 화자 구분 → ⑥ 단어마다 말소리일 확률(VAD 점수). 후보를 쓸지·지어낸 말 거르기·단어에 화자 붙이기는 앱이 한다 (`engine/speechcheck.py`, `engine/speakers.py` — AI 없이 다시 만들 수 있게) |
+| 화자 구분 모델 (5단계) | `pyannote/speaker-diarization-community-1` (WhisperX 3.8 기본, pyannote-audio 4.x). Hugging Face 에서 약관 동의 + 토큰이 있어야 처음 받을 수 있고, 받은 뒤에는 토큰 없이도 쓴다. 토큰은 OS 보안 저장소(keyring)에만 저장하고 작업 프로세스에는 환경 변수로만 넘긴다 (요청 파일·로그에 남지 않게) |
 | 처음 받는 용량 (WhisperX) | 환경 약 1.1GB + large-v3 약 2.9GB + 한국어 정렬 모델 약 1.2GB (Mac, 2026-12-08 실측). Windows + NVIDIA 는 CUDA용 torch 때문에 환경이 약 3GB 더 크다 (13단계에서 실측) |
 | 검토했지만 넣지 않은 실행 프로그램 (4단계) | whisper.cpp (Windows AMD·Intel Vulkan 후보) — CPU 의 faster-whisper 와 글자가 10.7% 달라서. mlx-whisper (Mac 후보) — 후보 하나만 보는 받아 적기뿐이라서. 자세히는 SPEC.md 3장 "4단계 확인" |
 
@@ -73,7 +74,7 @@ SPEC.md 2장의 "권장 기술 스택"을 그대로 확정했다. 아래 "단계
 | Whisper large-v3 모델(OpenAI), faster-whisper, CTranslate2 | MIT | 없음 (whisper.cpp·mlx-whisper는 4단계에서 넣지 않기로 함) |
 | WhisperX | BSD-2 | 없음 |
 | PyTorch | BSD-3 | 없음 |
-| pyannote (화자분리) | 코드 MIT, 모델은 Hugging Face에서 사용 조건 동의 필요 | 모델은 사용자가 직접 동의하고 받음 (SPEC.md 4.1) |
+| pyannote (화자분리) | 코드 MIT, 화자 구분 모델 `speaker-diarization-community-1` 은 CC-BY-4.0 (Hugging Face 에서 약관 동의 필요) | 모델은 사용자가 직접 동의하고 받음 (SPEC.md 4.1). CC-BY 이므로 오픈소스 고지에 출처(pyannote)를 적는다 (12단계) |
 | Inno Setup | Inno Setup License (무료) | 없음 |
 
 - 언어별 정렬 모델(WhisperX가 쓰는 wav2vec2 등)은 모델마다 라이선스가 다르다 → 8단계에서 manifest에 모델을 넣을 때 확인한다 (4단계에서는 새 모델을 넣지 않음 — Mac 가속도 같은 모델 파일).

@@ -15,16 +15,22 @@
     uv run clipcaption-engine lists                      # 추임새·비속어·찾아 바꾸기 목록 보기
     uv run clipcaption-engine lists replace --add 유튭 유튜브   (--remove, --move, --import, --export, --reset)
     uv run clipcaption-engine lists fillers ko --add 그러니까   (profanity, profanity-exceptions 도 같은 방법)
+    uv run clipcaption-engine token                      # 화자 구분용 Hugging Face 토큰 상태 (5단계)
+    uv run clipcaption-engine token set                  # 토큰 저장 (붙여 넣기 — 화면에 보이지 않음)
+    uv run clipcaption-engine token check | delete
 transcribe·rebuild 에 --preset 이름 을 주면 그 프리셋에서 시작하고, 함께 준 옵션이 그 위에 덮어쓴다.
 transcribe 에 --translate 를 붙이면 영어 번역 자막 (영어로만, 시간은 문장 단위 — SPEC.md 4.1 번역).
 transcribe·rebuild 에 --premiere 를 붙이면 Premiere용 (영상이 키프레임으로 시작하지 않아 Premiere가 앞부분을
 잘라 내는 파일이면 자막도 그만큼 당김, SPEC.md 4.3).
+transcribe 에 --speakers 를 붙이면 화자 구분 (Hugging Face 토큰 필요 — token set). 화자를 빼거나 이름을 붙이는 것은
+--exclude-speaker 2, --speaker-name 1=철수 (transcribe·rebuild — 파일마다, 프리셋에는 넣지 않음).
 자막 옵션은 --help 로 볼 수 있다 (SPEC.md 4.1, 기본값은 engine/options.py).
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import re
 import sys
@@ -33,16 +39,19 @@ from dataclasses import replace
 from pathlib import Path
 
 from clipcaption.common import paths
+from clipcaption.common.secrets import SecretStoreError
 from clipcaption.common.storage import SettingsError
-from clipcaption.engine import accel, audio, envs, languages, presets, textlists
+from clipcaption.engine import accel, audio, envs, hf_token, languages, presets, textlists
 from clipcaption.engine.cues import build_cues
 from clipcaption.engine.export import default_output_path
 from clipcaption.engine.export.srt import write_srt
 from clipcaption.engine.options import (
     FRAME_RATES, NUMBER_STYLES, OPTION_LABELS, PROFANITY_MODES, PUNCTUATION_OPTIONS, SOUND_TAG_MODES,
-    SPEECH_SENSITIVITY_VAD, CueOptions, OptionError, RecognitionOptions, changed_fields,
+    SPEAKER_LABEL_MODES, SPEECH_SENSITIVITY_VAD, CueOptions, OptionError, RecognitionOptions, changed_fields,
     describe_value,
 )
+from clipcaption.engine.speakers import DEFAULT_LABEL, SpeakerChoices, summarize
+from clipcaption.engine.speechcheck import Selection, select_segments
 from clipcaption.engine.transcribe import TranscribeError, TranscribeRequest, transcribe
 from clipcaption.engine.transcript import Transcript
 from clipcaption.identity import get_identity
@@ -56,6 +65,16 @@ STAGE_TEXT = {
     "translate": "영어로 번역하며 받아 적는 중",
     "load_align_model": "단어 정렬 모델 불러오는 중",
     "align": "단어마다 시간 맞추는 중",
+    "relisten": "빠진 말 다시 듣는 중",
+    "diarize": "화자 구분 중 (누가 말했는지)",
+}
+
+# 화자 구분을 하지 못한 이유 (작업 프로세스의 diarize_unavailable 경고)
+DIARIZE_PROBLEM_TEXT = {
+    "token": "Hugging Face 토큰이 없거나 맞지 않아 화자 구분 모델을 받지 못했습니다. token set 으로 토큰을 저장하세요.",
+    "terms": f"화자 구분 모델 약관에 동의하지 않은 계정의 토큰입니다. {hf_token.MODEL_PAGE} 에서 동의해 주세요.",
+    "download": "화자 구분 모델을 내려받지 못했습니다 (인터넷 연결을 확인하세요).",
+    "failed": "화자 구분 중 문제가 생겼습니다.",
 }
 
 
@@ -100,7 +119,7 @@ def timing_text(info: dict) -> str:
 
 DEVICE_TEXT = {"cpu": "CPU", "mps": "그래픽카드(Mac)", "cuda": "그래픽카드(NVIDIA)"}
 FALLBACK_STAGE_TEXT = {"load_model": "AI 모델 불러오기", "transcribe": "음성 인식", "detect_speech": "말소리 구간 찾기",
-                       "align": "단어 시간 맞추기"}
+                       "align": "단어 시간 맞추기", "diarize": "화자 구분"}
 
 
 def device_text(device: str | None) -> str:
@@ -133,6 +152,13 @@ class ProgressPrinter:
             stage = FALLBACK_STAGE_TEXT.get(event.get("stage"), event.get("stage"))
             self._line(f"    참고: {stage}을(를) 그래픽카드로 하지 못해 CPU로 합니다 (느릴 수 있음). "
                        f"이유: {event.get('message')}", end="\n")
+        elif kind == "warning" and event.get("code") == "diarize_unavailable":
+            if self.inline:
+                self._line("", end="\n")
+            text = DIARIZE_PROBLEM_TEXT.get(event.get("reason"), DIARIZE_PROBLEM_TEXT["failed"])
+            self._line(f"    참고: {text} 자막은 화자 없이 만듭니다.", end="\n")
+        elif kind == "note":
+            self._line(f"    참고: {event.get('message')}", end="\n")
         elif kind == "stage":
             stage = "translate" if self.translate and event.get("stage") == "transcribe" else event.get("stage")
             text = STAGE_TEXT.get(stage, stage)
@@ -154,6 +180,8 @@ class ProgressPrinter:
             if event.get("align_device") and event.get("aligned"):
                 devices += f", 단어 시간 {device_text(event.get('align_device'))}"
             self._line(f"    언어: {language} · 장치: {devices} · 시간 맞춤: {aligned}", end="\n")
+            if event.get("speakers") is not None:
+                self._line(f"    화자 구분: {event['speakers']}명", end="\n")
 
     def _line(self, text: str, end: str) -> None:
         self.stream.write(text + end)
@@ -232,9 +260,13 @@ def cmd_transcribe(args) -> int:
     options = cue_options_from_args(args, preset.cues if preset else None)
     recognition = recognition_from_args(args, preset.recognition if preset else None)
     lists = textlists.load_text_lists()
+    speakers = speaker_choices_from_args(args)
+    if recognition.diarize and not token_ready():
+        print("참고: 화자 구분 모델을 받으려면 Hugging Face 토큰이 필요합니다 (token set). "
+              "이미 받아 두었으면 토큰 없이도 됩니다.", file=sys.stderr)
     request = TranscribeRequest(
         media=media, language=args.language, translate=args.translate, start=args.start, end=args.end,
-        device=args.device, recognition=recognition,
+        device=args.device, recognition=recognition, relisten=not args.no_relisten,
     )
     printer = ProgressPrinter(translate=args.translate)
     transcript = transcribe(request, on_event=printer)
@@ -242,7 +274,9 @@ def cmd_transcribe(args) -> int:
 
     if args.json:
         Path(args.json).write_text(json.dumps(transcript.to_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
-    cues = build_cues(transcript, options, cut_front=premiere_cut(transcript, args.premiere), lists=lists)
+    report_transcript(transcript, options, speakers)
+    cues = build_cues(transcript, options, cut_front=premiere_cut(transcript, args.premiere), lists=lists,
+                      speakers=speakers)
     output = Path(args.output).expanduser() if args.output else default_output_path(media, ".srt")
     write_srt(cues, output)
     print(f"[{printer._elapsed()}] 완료: 자막 {len(cues)}개 → {output}", file=sys.stderr)
@@ -256,17 +290,21 @@ def cmd_rebuild(args) -> int:
         return 1
     preset = presets.get_preset(" ".join(args.preset)) if args.preset else None
     options = cue_options_from_args(args, preset.cues if preset else None)
+    speakers = speaker_choices_from_args(args)
     lists = textlists.load_text_lists()
     try:
         transcript = Transcript.from_dict(json.loads(source.read_text(encoding="utf-8")))
     except (ValueError, TypeError, AttributeError) as error:
         print(f"인식 결과 파일을 읽지 못했습니다: {error}", file=sys.stderr)
         return 1
-    if preset is not None and preset.recognition != RecognitionOptions():
+    recognition = preset.recognition if preset is not None else RecognitionOptions()
+    if replace(recognition, diarize=False) != RecognitionOptions():
         print("참고: 이 프리셋의 고급 옵션(음성 감지 민감도·인식 힌트)은 받아 적을 때 쓰는 것이라 "
               "rebuild 에는 쓰이지 않습니다.", file=sys.stderr)
     cleanup_notes(transcript, options)
-    cues = build_cues(transcript, options, cut_front=premiere_cut(transcript, args.premiere), lists=lists)
+    report_transcript(transcript, options, speakers, wanted_speakers=recognition.diarize)
+    cues = build_cues(transcript, options, cut_front=premiere_cut(transcript, args.premiere), lists=lists,
+                      speakers=speakers)
     output = Path(args.output).expanduser() if args.output else default_output_path(source, ".srt")
     write_srt(cues, output)
     print(f"완료: 자막 {len(cues)}개 → {output}", file=sys.stderr)
@@ -279,6 +317,56 @@ def cleanup_notes(transcript: Transcript, options: CueOptions) -> None:
         print("참고: 숫자 표기는 한국어 자막에만 적용됩니다.", file=sys.stderr)
     if options.remove_repeats and transcript.joins_without_spaces:
         print("참고: 반복어 제거는 띄어쓰기가 없는 언어(일본어·중국어 등)에는 적용되지 않습니다.", file=sys.stderr)
+
+
+def describe_selection(selection: Selection) -> list[str]:
+    """빠진 말 다시 듣기·지어낸 말 거르기 결과 (SPEC.md 3장 — 5단계)"""
+    lines = []
+    if selection.added:
+        lines.append(f"빠진 말 {len(selection.added)}개를 다시 들어 넣었습니다: "
+                     + ", ".join(f"\"{s.text.strip()}\"" for s in selection.added[:5])
+                     + (" …" if len(selection.added) > 5 else ""))
+    if selection.replaced:
+        lines.append(f"시간이 틀렸던 문장 {len(selection.replaced)}개를 다시 들은 시간으로 바꿨습니다: "
+                     + ", ".join(f"\"{new.text.strip()}\"" for _old, new in selection.replaced[:5]))
+    dropped = selection.no_speech + selection.hallucinations
+    if dropped:
+        lines.append(f"말소리가 없는 곳(배경음악·효과음)에 적힌 글 {len(dropped)}개를 뺐습니다: "
+                     + ", ".join(f"\"{s.text.strip()}\"" for s in dropped[:5]) + (" …" if len(dropped) > 5 else ""))
+    return lines
+
+
+def time_text(seconds: float) -> str:
+    seconds = int(round(seconds))
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def report_transcript(transcript: Transcript, options: CueOptions, speakers: SpeakerChoices,
+                      wanted_speakers: bool = False) -> None:
+    """자막을 만들기 전에 알려 줄 것: 다시 듣기·거르기 결과, 화자 목록, 화자 옵션을 쓸 수 없는 경우"""
+    selection = select_segments(transcript)
+    for line in describe_selection(selection):
+        print(line, file=sys.stderr)
+    speaker_options = (options.speaker_labels != "off" or options.speaker_dash or speakers.names or speakers.excluded)
+    if not transcript.diarized:
+        if speaker_options or wanted_speakers:
+            print("참고: 이 인식 결과에는 화자 구분 결과가 없어서 화자 옵션(화자 표시·대시·화자 빼기·이름)이 쓰이지 "
+                  "않습니다. --speakers 를 붙여 다시 받아 적으세요.", file=sys.stderr)
+        return
+    summary = summarize(transcript, selection.segments)
+    print(f"화자 {len(summary)}명 (말한 시간 순서가 아니라 처음 말한 순서):", file=sys.stderr)
+    for item in summary:
+        mark = " — 자막에서 뺌" if item.number in speakers.excluded else ""
+        sample = f" \"{item.sample}\"" if item.sample else ""
+        print(f"  {speakers.label(item.number)}: 말한 시간 {time_text(item.talk_time)}, 낱말 {item.words}개{sample}{mark}",
+              file=sys.stderr)
+    known = {item.number for item in summary}
+    unknown = sorted((set(speakers.names) | set(speakers.excluded)) - known)
+    if unknown:
+        print(f"참고: 이 파일에 없는 화자 번호입니다: {', '.join(map(str, unknown))}", file=sys.stderr)
+    if len(summary) > 1 and not speakers.excluded and not speakers.names:
+        print("    화자를 빼려면 --exclude-speaker 번호, 이름을 붙이려면 --speaker-name 번호=이름 "
+              "(rebuild 로 AI 없이 다시 만들 수 있음)", file=sys.stderr)
 
 
 def premiere_cut(transcript: Transcript, premiere: bool) -> float:
@@ -347,7 +435,15 @@ _CUE_ARGUMENTS: list[tuple[str, str, dict]] = [
     ("--max-cps", "max_cps", dict(type=_float_or_off, metavar="N", help="읽기 속도 제한: 초당 최대 글자 수 (0 = 끄기, 기본)")),
     ("--min-duration", "min_duration", dict(type=float, metavar="초", help="최소 표시 시간 (기본 1.0)")),
     ("--max-duration", "max_duration", dict(type=float, metavar="초", help="최대 표시 시간 (기본 7.0)")),
+    ("--speaker-labels", "speaker_labels", dict(choices=SPEAKER_LABEL_MODES,
+                                                help="화자 표시: off 표시 안 함(기본) / prefix 자막 앞에 [화자1]")),
+    ("--speaker-split", "speaker_split", dict(action=_BOOL, help="화자가 바뀌면 새 자막 (기본: 켜짐)")),
+    ("--dash", "speaker_dash", dict(action=_BOOL,
+                                    help="대시 표시: 짧게 주고받는 두 화자의 말을 한 자막에 \"- 안녕\" / \"- 반가워\" (기본: 꺼짐)")),
 ]
+
+_TEXT_OPTIONS = ("remove_fillers", "remove_repeats", "profanity", "apply_replacements", "numbers", "sound_tags")
+_SPEAKER_OPTIONS = ("speaker_labels", "speaker_split", "speaker_dash")
 
 
 def _dest(flag: str) -> str:
@@ -357,16 +453,45 @@ def _dest(flag: str) -> str:
 def add_cue_option_arguments(parser: argparse.ArgumentParser) -> None:
     text = parser.add_argument_group("텍스트 정리 (SPEC.md 4.1)")
     group = parser.add_argument_group("자막 옵션 (SPEC.md 4.1)")
+    speaker = parser.add_argument_group("화자 옵션 — 화자 구분을 한 결과에만 (SPEC.md 4.1)")
     group.add_argument("--remove-punctuation", type=parse_punctuation, default=None, metavar="부호",
                        help='뺄 문장부호 (예: ".," → 마침표·쉼표 빼기, ".,?!" → 모두 빼기, "" → 모두 넣기)')
     for flag, name, settings in _CUE_ARGUMENTS:
-        target = text if name in ("remove_fillers", "remove_repeats", "profanity", "apply_replacements", "numbers",
-                                  "sound_tags") else group
+        target = text if name in _TEXT_OPTIONS else speaker if name in _SPEAKER_OPTIONS else group
         target.add_argument(flag, dest=_dest(flag), default=None, **settings)
+
+
+def _speaker_number(text: str) -> int:
+    if not text.strip().isdigit() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"화자 번호는 1 이상의 숫자입니다: {text}")
+    return int(text)
+
+
+def _speaker_name(text: str) -> tuple[int, str]:
+    number, sep, name = text.partition("=")
+    if not sep or not " ".join(name.split()):
+        raise argparse.ArgumentTypeError(f"번호=이름 모양으로 적어 주세요 (예: 1=철수): {text}")
+    return _speaker_number(number), " ".join(name.split())
+
+
+def add_speaker_choice_arguments(parser: argparse.ArgumentParser) -> None:
+    """파일마다 정하는 화자 설정 (프리셋에 넣지 않음 — 화자 번호는 파일마다 다르다)"""
+    group = parser.add_argument_group("화자 — 이 파일에만 (화자 번호는 받아 적은 뒤 보여 줌)")
+    group.add_argument("--exclude-speaker", type=_speaker_number, action="append", metavar="번호",
+                       help="이 화자의 말을 자막에서 뺌 (게임 캐릭터 대사 등). 여러 번 줄 수 있음")
+    group.add_argument("--speaker-name", type=_speaker_name, action="append", metavar="번호=이름",
+                       help=f"화자 이름 (기본: {DEFAULT_LABEL.format(n=1)}, {DEFAULT_LABEL.format(n=2)} …). 예: 1=철수")
+
+
+def speaker_choices_from_args(args) -> SpeakerChoices:
+    names = dict(getattr(args, "speaker_name", None) or [])
+    return SpeakerChoices(names=names, excluded=frozenset(getattr(args, "exclude_speaker", None) or []))
 
 
 def add_recognition_arguments(parser: argparse.ArgumentParser) -> None:
     # 정확도/속도는 고르지 않는다: 늘 가장 정확한 설정으로 받아 적는다 (SPEC.md 4.1, 2026-12-09 사용자 결정)
+    parser.add_argument("--speakers", dest="diarize", action=_BOOL, default=None,
+                        help="화자 구분: 누가 말했는지 나눔 (Hugging Face 토큰 필요 — token set. 기본: 꺼짐)")
     group = parser.add_argument_group("고급 옵션 — 받아 적을 때 씀 (SPEC.md 4.1)")
     group.add_argument("--sensitivity", choices=list(SPEECH_SENSITIVITY_VAD), default=None,
                        help="음성 감지 민감도: low 게임 소리·잡음을 덜 잡음 / normal 보통(기본) / high 작은 목소리까지")
@@ -395,7 +520,7 @@ def cue_options_from_args(args, base: CueOptions | None = None) -> CueOptions:
 
 def recognition_from_args(args, base: RecognitionOptions | None = None) -> RecognitionOptions:
     changes = {}
-    for arg, name in (("sensitivity", "speech_sensitivity"), ("hint", "hint")):
+    for arg, name in (("sensitivity", "speech_sensitivity"), ("hint", "hint"), ("diarize", "diarize")):
         value = getattr(args, arg, None)
         if value is not None:
             changes[name] = value
@@ -507,6 +632,70 @@ def cmd_lists(args) -> int:
     return 0
 
 
+# ── 화자 구분 토큰 (5단계) ──
+
+
+def token_ready() -> bool:
+    try:
+        return hf_token.load_token() is not None
+    except SecretStoreError:
+        return False
+
+
+def read_secret_input(stream=None) -> str:
+    """토큰 입력: 다른 프로그램이 넘겨주면(파이프) 그것을, 아니면 화면에 보이지 않게 붙여 넣기"""
+    stream = stream if stream is not None else sys.stdin
+    if stream.isatty():
+        return getpass.getpass("Hugging Face 토큰을 붙여 넣고 Enter (화면에 보이지 않습니다): ")
+    return stream.readline()
+
+
+def print_check(check: hf_token.TokenCheck) -> None:
+    print(("확인됨: " if check.ok else "확인 결과: ") + check.message, file=sys.stderr)
+
+
+def cmd_token(args) -> int:
+    action = args.action or "status"
+    if action == "status":
+        token = hf_token.load_token()
+        if token is None:
+            print("화자 구분용 Hugging Face 토큰: 저장되어 있지 않음", file=sys.stderr)
+            print(hf_token.HOW_TO, file=sys.stderr)
+            print("토큰을 만든 뒤: token set", file=sys.stderr)
+        else:
+            print("화자 구분용 Hugging Face 토큰: 저장되어 있음 (이 컴퓨터의 보안 저장소). 확인하려면 token check",
+                  file=sys.stderr)
+        return 0
+    if action == "delete":
+        removed = hf_token.delete_token()
+        print("토큰을 지웠습니다." if removed else "저장된 토큰이 없습니다.", file=sys.stderr)
+        return 0
+    if action == "check":
+        token = hf_token.load_token()
+        if token is None:
+            print("저장된 토큰이 없습니다. token set 으로 저장하세요.", file=sys.stderr)
+            return 1
+        check = hf_token.check_token(token)
+        print_check(check)
+        return 0 if check.ok else 1
+    # set
+    try:
+        token = hf_token.clean_token(read_secret_input())
+    except hf_token.TokenError as error:
+        print(str(error), file=sys.stderr)
+        return 2
+    check = hf_token.check_token(token) if not args.no_check else None
+    if check is not None and check.status == "invalid":
+        print_check(check)
+        print("토큰을 저장하지 않았습니다.", file=sys.stderr)
+        return 1
+    hf_token.save_token(token)
+    print("토큰을 이 컴퓨터의 보안 저장소에 저장했습니다.", file=sys.stderr)
+    if check is not None:
+        print_check(check)
+    return 0 if check is None or check.status in ("ok", "offline") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="clipcaption-engine", description="자막 엔진 (명령줄)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -533,9 +722,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"],
                       help="개발·시험용. 기본(auto): 컴퓨터에 맞춰 자동 (SPEC.md 3장)")
     p_tr.add_argument("--json", help="인식 결과(단어별 시간)를 JSON 으로도 저장 (rebuild 로 다시 쓸 수 있음)")
+    p_tr.add_argument("--no-relisten", action="store_true", help=argparse.SUPPRESS)  # 시험용: 빠진 말 다시 듣기 끄기
     add_preset_argument(p_tr)
     add_recognition_arguments(p_tr)
     add_cue_option_arguments(p_tr)
+    add_speaker_choice_arguments(p_tr)
     _add_premiere_argument(p_tr)
     p_tr.set_defaults(func=cmd_transcribe)
 
@@ -544,6 +735,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_re.add_argument("-o", "--output", help="저장할 SRT 경로 (기본: 인식 결과와 같은 폴더, 같은 이름.srt)")
     add_preset_argument(p_re)
     add_cue_option_arguments(p_re)
+    add_speaker_choice_arguments(p_re)
     _add_premiere_argument(p_re)
     p_re.set_defaults(func=cmd_rebuild)
 
@@ -560,6 +752,14 @@ def build_parser() -> argparse.ArgumentParser:
     add_recognition_arguments(pr_save)
     add_cue_option_arguments(pr_save)
     p_pr.set_defaults(func=cmd_preset)
+
+    p_tok = sub.add_parser("token", help="화자 구분용 Hugging Face 토큰 (보기·저장·확인·지우기)")
+    tok_sub = p_tok.add_subparsers(dest="action")
+    tok_set = tok_sub.add_parser("set", help="토큰 저장 (붙여 넣기 — 화면에 보이지 않음)")
+    tok_set.add_argument("--no-check", action="store_true", help="Hugging Face 에 확인하지 않고 저장")
+    tok_sub.add_parser("check", help="저장한 토큰이 맞는지, 화자 구분 모델을 받을 수 있는지 확인 (인터넷)")
+    tok_sub.add_parser("delete", help="저장한 토큰 지우기")
+    p_tok.set_defaults(func=cmd_token)
 
     p_li = sub.add_parser("lists", help="텍스트 정리 목록(추임새·비속어·찾아 바꾸기) 보기·고치기")
     li_sub = p_li.add_subparsers(dest="kind")
@@ -601,7 +801,7 @@ def main(argv: list[str] | None = None) -> int:
     except OptionError as error:
         print(f"옵션 오류: {error}", file=sys.stderr)
         return 2
-    except SettingsError as error:
+    except (SettingsError, SecretStoreError) as error:
         print(f"오류: {error}", file=sys.stderr)
         return 1
     except (TranscribeError, envs.EngineEnvError, accel.UnsupportedComputer) as error:

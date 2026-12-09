@@ -118,3 +118,60 @@ def test_translate_english_speech_keeps_word_timing(tmp_path, monkeypatch):
                    check=True)
     transcript = transcribe(TranscribeRequest(media=speech, translate=True))
     assert transcript.info["source_language"] == "en" and transcript.aligned
+
+
+# ── 5단계: 화자 구분 (화자 구분 모델을 받아 둔 경우만) ──
+
+DIALOGUE = [
+    "안녕하세요, 오늘 인터뷰에 나와 주셔서 감사합니다.",
+    "네, 불러 주셔서 고맙습니다. 반갑습니다.",
+    "요즘 어떤 게임을 제일 많이 하세요?",
+    "요즘은 공포 게임을 자주 합니다. 혼자 하면 정말 무서워요.",
+    "그렇군요. 다음 방송도 기대하겠습니다.",
+    "네, 많이 봐 주세요. 감사합니다.",
+]
+
+
+def korean_voices() -> list[str]:
+    """Mac 음성 합성의 한국어 목소리 이름 (유나 먼저). 영어 목소리는 한국어를 읽지 않으므로 이름으로 고르지 않는다
+    (예: "Grandpa" 는 영어 목소리 — 한국어 목소리는 "Grandpa (한국어(한국))")."""
+    listing = subprocess.run(["say", "-v", "?"], capture_output=True, text=True, check=True).stdout
+    names = [m.group(1).strip() for m in re.finditer(r"^(.+?)\s{2,}ko_KR\b", listing, re.MULTILINE)]
+    names = list(dict.fromkeys(names))
+    return sorted(names, key=lambda name: name != "Yuna")
+
+
+@pytest.mark.skipif(not (HUB / "models--pyannote--speaker-diarization-community-1").is_dir(),
+                    reason="화자 구분 모델을 아직 받지 않음 (Hugging Face 토큰 필요)")
+def test_two_speakers_are_told_apart(tmp_path, monkeypatch):
+    """두 한국어 목소리가 번갈아 말하는 대화 → 화자 2명, 문장마다 화자가 맞다.
+    인터넷 없이 돌려 모델을 받은 뒤에는 토큰 없이도 됨을 함께 확인한다."""
+    from clipcaption.engine.options import CueOptions, RecognitionOptions
+
+    voices = korean_voices()
+    if len(voices) < 2:
+        pytest.skip("한국어 목소리가 두 개 필요")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    parts = []
+    for k, text in enumerate(DIALOGUE):
+        part = tmp_path / f"{k}.aiff"
+        subprocess.run(["say", "-v", voices[k % 2], "-o", str(part), text], check=True)
+        parts.append(part)
+    listing = tmp_path / "list.txt"
+    listing.write_text("".join(f"file '{p}'\n" for p in parts), encoding="utf-8")
+    dialogue = tmp_path / "대화.wav"
+    subprocess.run([audio.find_tool("ffmpeg"), "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(listing),
+                    str(dialogue)], check=True)
+
+    transcript = transcribe(TranscribeRequest(media=dialogue, language="ko",
+                                              recognition=RecognitionOptions(diarize=True)))
+    assert transcript.diarized
+    assert len({who for _a, _b, who in transcript.speaker_turns}) == 2
+    cues = build_cues(transcript, CueOptions(speaker_labels="prefix"))
+    assert {c.speaker for c in cues} == {1, 2}
+    assert cues[0].text.startswith("[화자1]")
+
+    def speaker_of(fragment):
+        return next(c.speaker for c in cues if fragment in c.text.replace("\n", " "))
+
+    assert [speaker_of(t) for t in ("인터뷰", "고맙습니다", "어떤 게임", "무서워요", "기대하겠습니다")] == [1, 2, 1, 2, 1]

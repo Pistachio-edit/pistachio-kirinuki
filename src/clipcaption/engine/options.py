@@ -2,7 +2,7 @@
 
 - CueOptions: 인식 결과(단어별 시간)를 자막 블록으로 만드는 옵션 (텍스트 정리·문장부호·줄바꿈·타이밍).
   AI 를 다시 돌리지 않고 이 옵션만 바꿔 자막을 다시 만들 수 있다 (명령줄 rebuild, 9단계 미리보기).
-- RecognitionOptions: AI 가 받아 적을 때 쓰는 고급 옵션 (음성 감지 민감도, 인식 힌트 문장).
+- RecognitionOptions: AI 가 받아 적을 때 쓰는 옵션 (화자 구분 켜기, 고급 옵션: 음성 감지 민감도, 인식 힌트 문장).
   바꾸면 다시 받아 적어야 한다. 언어는 파일마다 고르므로 engine/transcribe.py 의 TranscribeRequest 에 있다.
 
 GUI(9단계)·Premiere 플러그인(11단계)·프리셋(engine/presets.py)이 모두 이 모양을 쓴다.
@@ -36,6 +36,7 @@ PUNCTUATION_OPTIONS = {"keep_period": ".", "keep_comma": ",", "keep_question": "
 PROFANITY_MODES = ("off", "mask", "remove")  # 비속어: 끄기 / ***로 가리기 / 삭제
 NUMBER_STYLES = ("keep", "digits", "hangul")  # 숫자 표기: 그대로 / 아라비아 숫자로 / 한글로 (한국어만)
 SOUND_TAG_MODES = ("keep", "remove")  # 소리 태그 (웃음)·[음악]: 유지 / 제거
+SPEAKER_LABEL_MODES = ("off", "prefix")  # 화자 표시: 표시 안 함 / 자막 앞에 [화자1] (SPEC.md 4.1 화자)
 
 # 고급 옵션 (SPEC.md 4.1 '고급 옵션').
 # '정확도/속도' 옵션은 없다: 늘 가장 정확한 설정(Whisper 가 후보 5개를 비교, workers/whisperx_worker.py
@@ -49,6 +50,7 @@ _CHOICES: dict[str, tuple[str, tuple[str, ...]]] = {
     "profanity": ("비속어 필터", PROFANITY_MODES),
     "numbers": ("숫자 표기", NUMBER_STYLES),
     "sound_tags": ("소리 태그", SOUND_TAG_MODES),
+    "speaker_labels": ("화자 표시", SPEAKER_LABEL_MODES),
 }
 
 # 화면·명령줄에 보일 이름 (GUI 9단계도 이것을 쓴다)
@@ -79,6 +81,10 @@ OPTION_LABELS: dict[str, str] = {
     "max_cps": "읽기 속도 제한(초당 글자 수)",
     "min_duration": "최소 표시 시간(초)",
     "max_duration": "최대 표시 시간(초)",
+    "speaker_labels": "화자 표시",
+    "speaker_split": "화자가 바뀌면 새 자막",
+    "speaker_dash": "대시 표시 (대화)",
+    "diarize": "화자 구분",
     "speech_sensitivity": "음성 감지 민감도",
     "hint": "인식 힌트 문장",
 }
@@ -86,6 +92,7 @@ CHOICE_LABELS: dict[str, dict[str, str]] = {
     "profanity": {"off": "끄기", "mask": "***로 가리기", "remove": "삭제"},
     "numbers": {"keep": "그대로", "digits": "아라비아 숫자로", "hangul": "한글로"},
     "sound_tags": {"keep": "유지", "remove": "제거"},
+    "speaker_labels": {"off": "표시 안 함", "prefix": "자막 앞에 [화자1]"},
     "speech_sensitivity": {"low": "낮음 (게임 소리·잡음을 덜 잡음)", "normal": "보통",
                            "high": "높음 (작은 목소리까지 잡음)"},
 }
@@ -113,7 +120,7 @@ _INT_FIELDS = {"max_chars_per_line", "max_lines", "shortform_words", "lead_in_ms
 _BOOL_FIELDS = {
     "remove_fillers", "remove_repeats", "apply_replacements",
     "keep_period", "keep_comma", "keep_question", "keep_exclamation",
-    "natural_breaks", "balance_lines", "sentence_split", "chain",
+    "natural_breaks", "balance_lines", "sentence_split", "chain", "speaker_split", "speaker_dash",
 }
 
 
@@ -156,6 +163,11 @@ class CueOptions:
     # 짧게 잡아서, 이게 없으면 짧은 말("오케이")의 자막이 읽기도 전에 사라진다 (2단계).
     min_duration: float = 1.0
     max_duration: float = 7.0
+
+    # ── 화자 (화자 구분을 켜고 받아 적은 결과에만 — SPEC.md 4.1 화자, 5단계) ──
+    speaker_labels: str = "off"  # 화자 표시: off / prefix (자막 앞에 "[화자1] ", 한 자막 안에서 바뀌면 그 자리에도)
+    speaker_split: bool = True  # 화자가 바뀌면 새 자막 (서로 다른 화자의 말을 한 자막에 섞지 않음)
+    speaker_dash: bool = False  # 대시 표시: 짧게 주고받는 두 화자의 말을 한 자막에 "- 안녕\n- 반가워" 로
 
     def __post_init__(self) -> None:
         for name, (label, allowed) in _CHOICES.items():
@@ -216,12 +228,17 @@ class CueOptions:
 
 @dataclass(frozen=True)
 class RecognitionOptions:
-    """AI 가 받아 적을 때 쓰는 고급 옵션 (SPEC.md 4.1 '고급 옵션', 화면에서는 기본으로 숨김)."""
+    """AI 가 받아 적을 때 쓰는 옵션: 화자 구분 켜기(간단 모드에도 보임 — SPEC.md 4.4)와
+    고급 옵션(음성 감지 민감도·인식 힌트 — SPEC.md 4.1 '고급 옵션', 화면에서는 기본으로 숨김)."""
 
     speech_sensitivity: str = "normal"  # 음성 감지 민감도 low / normal / high (SPEECH_SENSITIVITY_VAD)
     hint: str = ""  # 인식 힌트 문장: 영상 주제·용어 (Whisper 의 initial prompt)
+    # 화자 구분 (WhisperX + pyannote, Hugging Face 토큰 필요 — SPEC.md 4.1 화자분리). 토큰이 없으면 화자 없이 만든다
+    diarize: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.diarize, bool):
+            raise OptionError("화자 구분은 켜기/끄기(true/false) 값이어야 합니다.")
         if self.speech_sensitivity not in SPEECH_SENSITIVITY_VAD:
             raise OptionError(
                 f"음성 감지 민감도는 {' / '.join(SPEECH_SENSITIVITY_VAD)} 중 하나여야 합니다: {self.speech_sensitivity!r}"
