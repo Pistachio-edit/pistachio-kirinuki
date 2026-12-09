@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from clipcaption.common import paths
-from clipcaption.engine import audio
+from clipcaption.engine import accel, audio
 from clipcaption.engine.envs import EngineEnv, EngineEnvError, get_env
 from clipcaption.engine.options import RecognitionOptions
 from clipcaption.engine.process import hidden_window_flags
@@ -40,9 +40,11 @@ class TranscribeError(RuntimeError):
 @dataclass(frozen=True)
 class TranscribeRequest:
     media: Path
-    language: str | None = None  # None 이면 자동 감지
+    language: str | None = None  # 말소리의 언어. None 이면 자동 감지
+    translate: bool = False  # 영어 번역 자막 (SPEC.md 4.1 번역 — 영어로만, 문장 단위 시간)
     start: float | None = None  # 초. 주면 그 구간만 처리 (Premiere 클립의 in/out 등)
     end: float | None = None
+    # auto: 컴퓨터에 맞춰 자동 (engine/accel.py, SPEC.md 3장 — 사용자가 고르는 화면 없음). cpu/cuda/mps 는 개발·시험용
     device: str = "auto"
     recognition: RecognitionOptions = RecognitionOptions()  # 고급 옵션: 음성 감지 민감도, 인식 힌트
 
@@ -56,11 +58,23 @@ def worker_command(env: EngineEnv, request_file: Path) -> list[str]:
     return [str(env.python), "-I", "-X", "utf8", "-u", str(worker_script(env.name)), str(request_file)]
 
 
-def _validate(request: TranscribeRequest) -> EngineEnv:
+def _validate(request: TranscribeRequest) -> tuple[EngineEnv, accel.RunPlan]:
     env = get_env(ENGINE)
     if not env.is_installed():
         raise TranscribeError("자막 AI가 설치되어 있지 않습니다. 먼저 설치하세요.")
-    return env
+    try:
+        plan = accel.current_plan() if request.device == "auto" else accel.forced_plan(request.device)
+    except accel.UnsupportedComputer as error:
+        raise TranscribeError(str(error)) from None
+    return env, usable_plan(plan, env)
+
+
+def usable_plan(plan: accel.RunPlan, env: EngineEnv) -> accel.RunPlan:
+    """설치된 자막 AI 환경으로 그 실행 방식을 쓸 수 있는가. 그래픽카드용 부품(Windows NVIDIA 의 CUDA용 torch)이
+    설치되어 있지 않으면 CPU 로 한다 (그래픽카드를 새로 달았는데 아직 다시 받지 않은 경우 등 — SPEC.md 3장)."""
+    if plan.env_extra and env.installed_extra() != plan.env_extra:
+        return accel.cpu_plan("그래픽카드용 부품이 설치되어 있지 않아 CPU로 실행합니다 — 자막 AI를 다시 설치하면 가속합니다")
+    return plan
 
 
 def run_worker(env: EngineEnv, job: dict, job_dir: Path, on_event: EventCallback | None = None) -> dict:
@@ -130,7 +144,10 @@ def recognition_job(recognition: RecognitionOptions) -> dict:
 
 def transcribe(request: TranscribeRequest, on_event: EventCallback | None = None) -> Transcript:
     """파일 하나를 인식한다. 결과의 시간은 원본 파일 기준 (구간만 처리해도)."""
-    env = _validate(request)
+    env, plan = _validate(request)
+    if on_event:  # 이 컴퓨터의 실행 방식 (CPU 면 '느릴 수 있음' 안내 — SPEC.md 3장)
+        on_event({"event": "plan", "key": plan.key, "label": plan.label, "accelerated": plan.accelerated,
+                  "note": plan.note})
     media = Path(request.media)
     jobs_dir = paths.cache_dir() / "jobs"
     jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -143,8 +160,9 @@ def transcribe(request: TranscribeRequest, on_event: EventCallback | None = None
             "audio": str(wav),
             "model": MODEL,
             "language": request.language,
+            "task": "translate" if request.translate else "transcribe",
             "models_dir": str(paths.models_dir()),
-            "device": request.device,
+            **plan.job_fields(),
             **recognition_job(request.recognition),
         }
         data = run_worker(env, job, job_dir, on_event)
@@ -160,4 +178,5 @@ def transcribe(request: TranscribeRequest, on_event: EventCallback | None = None
         transcript = transcript.shifted(request.start)
     transcript.keyframe_offset = audio.keyframe_offset(media)  # Premiere용 자막에 쓴다 (SPEC.md 4.3)
     transcript.info["recognition"] = request.recognition.to_dict()  # 어떤 고급 옵션으로 받아 적었는지 남긴다
+    transcript.info["plan"] = {"key": plan.key, "label": plan.label}
     return transcript

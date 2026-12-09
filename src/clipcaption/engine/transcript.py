@@ -45,17 +45,23 @@ class Segment:
 
 @dataclass
 class Transcript:
-    language: str | None
+    language: str | None  # 자막 글자의 언어 (영어 번역이면 "en")
     segments: list[Segment]
     engine: str = ""
     model: str = ""
     aligned: bool = False  # 단어 단위 시간 정렬을 했는가
-    info: dict = field(default_factory=dict)  # 장치, 버전 등 참고 정보
+    # 장치, 버전 등 참고 정보. 영어 번역이면 info["task"] == "translate", info["source_language"] = 말소리의 언어
+    info: dict = field(default_factory=dict)
     # 음성 구간 감지(VAD)가 찾은 '말소리가 있는 구간' [(시작, 끝), …] — 시간 순서, 겹침 없음. 모르면 빈 목록
     speech: list[tuple[float, float]] = field(default_factory=list)
     # 첫 영상 키프레임 시각(초) — Premiere 는 여기를 0초로 삼고 앞부분을 버린다 (SPEC.md 4.3).
     # 영상이 없으면 0, 모르면 None (2단계에서 저장한 결과 등). build_cues(cut_front=…) 로 Premiere용 자막을 만든다
     keyframe_offset: float | None = None
+
+    @property
+    def translated(self) -> bool:
+        """영어 번역 자막인가 (단어 시간 없이 문장 시간만 있다 — SPEC.md 4.1 번역)"""
+        return self.info.get("task") == "translate"
 
     @property
     def joins_without_spaces(self) -> bool:
@@ -117,7 +123,9 @@ class Transcript:
             )
             for s in data.get("segments", [])
         ]
-        info = {k: data[k] for k in ("device", "versions", "align_error", "settings") if data.get(k) is not None}
+        # 참고 정보: 장치(그래픽카드를 못 써 CPU 로 한 단계 포함), 버전, 번역이면 말소리의 언어 (자막 글자의 언어는 language)
+        keys = ("device", "devices", "fallbacks", "versions", "align_error", "settings", "task", "source_language")
+        info = {k: data[k] for k in keys if data.get(k)}
         speech = [(float(a), float(b)) for a, b in data.get("speech", [])]
         return cls(
             language=data.get("language"), segments=segments, engine=data.get("engine", ""),

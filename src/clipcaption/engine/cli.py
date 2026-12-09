@@ -1,11 +1,11 @@
 """자막 엔진 명령줄 실행 (2단계, 3-1단계 자막 옵션). 화면(GUI)은 9단계, 로컬 서버는 8단계.
 
-    uv run clipcaption-engine status                     # 준비 상태 확인
-    uv run clipcaption-engine install whisperx           # 자막 AI(Whisper + WhisperX) 환경 만들기
+    uv run clipcaption-engine status                     # 준비 상태 확인 (이 컴퓨터의 실행 방식 포함, 4단계)
+    uv run clipcaption-engine install whisperx           # 자막 AI(Whisper + WhisperX) 환경 만들기 (컴퓨터에 맞춰 자동)
     uv run clipcaption-engine languages                  # 고를 수 있는 언어 목록
     uv run clipcaption-engine transcribe 영상.mp4        # 같은 폴더에 영상.srt 저장
         [-o 저장할.srt] [--language ko]
-        [--start 1:30 --end 2:00] [--json 인식결과.json] [자막 옵션…]
+        [--start 1:30 --end 2:00] [--json 인식결과.json] [--translate] [자막 옵션…]
     uv run clipcaption-engine rebuild 인식결과.json      # AI 를 다시 돌리지 않고 자막 옵션만 바꿔 다시 만들기
         [-o 저장할.srt] [자막 옵션…]
     uv run clipcaption-engine presets                    # 프리셋 목록 (3-2단계)
@@ -16,6 +16,7 @@
     uv run clipcaption-engine lists replace --add 유튭 유튜브   (--remove, --move, --import, --export, --reset)
     uv run clipcaption-engine lists fillers ko --add 그러니까   (profanity, profanity-exceptions 도 같은 방법)
 transcribe·rebuild 에 --preset 이름 을 주면 그 프리셋에서 시작하고, 함께 준 옵션이 그 위에 덮어쓴다.
+transcribe 에 --translate 를 붙이면 영어 번역 자막 (영어로만, 시간은 문장 단위 — SPEC.md 4.1 번역).
 transcribe·rebuild 에 --premiere 를 붙이면 Premiere용 (영상이 키프레임으로 시작하지 않아 Premiere가 앞부분을
 잘라 내는 파일이면 자막도 그만큼 당김, SPEC.md 4.3).
 자막 옵션은 --help 로 볼 수 있다 (SPEC.md 4.1, 기본값은 engine/options.py).
@@ -33,7 +34,7 @@ from pathlib import Path
 
 from clipcaption.common import paths
 from clipcaption.common.storage import SettingsError
-from clipcaption.engine import audio, envs, languages, presets, textlists
+from clipcaption.engine import accel, audio, envs, languages, presets, textlists
 from clipcaption.engine.cues import build_cues
 from clipcaption.engine.export import default_output_path
 from clipcaption.engine.export.srt import write_srt
@@ -52,6 +53,7 @@ STAGE_TEXT = {
     "download_model": "모델 내려받는 중 (처음 한 번만 — 몇 GB라 몇 분 걸릴 수 있습니다)",
     "detect_speech": "말소리 구간 찾는 중",
     "transcribe": "음성 인식 중",
+    "translate": "영어로 번역하며 받아 적는 중",
     "load_align_model": "단어 정렬 모델 불러오는 중",
     "align": "단어마다 시간 맞추는 중",
 }
@@ -89,13 +91,25 @@ def parse_punctuation(text: str) -> frozenset[str]:
 def timing_text(info: dict) -> str:
     if info.get("aligned"):
         return "단어 단위"
+    if info.get("align_error") == "translated":
+        return "문장 단위 (번역 자막은 원래 말과 단어가 맞지 않아 단어 시간을 맞출 수 없음)"
     if str(info.get("align_error") or "").startswith("load_failed"):
         return "단어 단위, 덜 정밀함 (단어 정렬 모델을 받지 못함 — 인터넷 연결을 확인하세요)"
     return "단어 단위, 덜 정밀함 (이 언어는 단어 정렬 모델이 없음)"
 
 
+DEVICE_TEXT = {"cpu": "CPU", "mps": "그래픽카드(Mac)", "cuda": "그래픽카드(NVIDIA)"}
+FALLBACK_STAGE_TEXT = {"load_model": "AI 모델 불러오기", "transcribe": "음성 인식", "detect_speech": "말소리 구간 찾기",
+                       "align": "단어 시간 맞추기"}
+
+
+def device_text(device: str | None) -> str:
+    return DEVICE_TEXT.get(device or "", device or "?")
+
+
 class ProgressPrinter:
-    def __init__(self, stream=None) -> None:
+    def __init__(self, stream=None, translate: bool = False) -> None:
+        self.translate = translate
         self.stream = stream if stream is not None else sys.stderr
         self.inline = self.stream.isatty()
         self.last_percent: dict[str, float] = {}
@@ -107,8 +121,21 @@ class ProgressPrinter:
 
     def __call__(self, event: dict) -> None:
         kind = event.get("event")
-        if kind == "stage":
-            text = STAGE_TEXT.get(event.get("stage"), event.get("stage"))
+        if kind == "plan":
+            self._line(f"실행 방식: {event.get('label')}", end="\n")
+            if event.get("note"):
+                self._line(f"    {event['note']}", end="\n")
+            if not event.get("accelerated"):
+                self._line(f"    {accel.SLOW_NOTE}", end="\n")
+        elif kind == "warning" and event.get("code") == "gpu_fallback":
+            if self.inline:
+                self._line("", end="\n")
+            stage = FALLBACK_STAGE_TEXT.get(event.get("stage"), event.get("stage"))
+            self._line(f"    참고: {stage}을(를) 그래픽카드로 하지 못해 CPU로 합니다 (느릴 수 있음). "
+                       f"이유: {event.get('message')}", end="\n")
+        elif kind == "stage":
+            stage = "translate" if self.translate and event.get("stage") == "transcribe" else event.get("stage")
+            text = STAGE_TEXT.get(stage, stage)
             self._line(f"[{self._elapsed()}] {text}…", end="\n")
         elif kind == "progress":
             stage, percent = event.get("stage"), float(event.get("percent", 0))
@@ -120,11 +147,32 @@ class ProgressPrinter:
             if self.inline:
                 self._line("", end="\n")
             aligned = timing_text(event)
-            self._line(f"    언어: {event.get('language')} · 장치: {event.get('device')} · 시간 맞춤: {aligned}", end="\n")
+            language = event.get("language")
+            if event.get("task") == "translate":
+                language = f"{event.get('source_language')} → 영어 번역"
+            devices = f"받아 적기 {device_text(event.get('device'))}"
+            if event.get("align_device") and event.get("aligned"):
+                devices += f", 단어 시간 {device_text(event.get('align_device'))}"
+            self._line(f"    언어: {language} · 장치: {devices} · 시간 맞춤: {aligned}", end="\n")
 
     def _line(self, text: str, end: str) -> None:
         self.stream.write(text + end)
         self.stream.flush()
+
+
+def describe_hardware(hardware: accel.Hardware) -> str:
+    parts = [{"mac": "Mac", "windows": "Windows", "linux": "Linux"}.get(hardware.os, hardware.os)]
+    for gpu in hardware.gpus:
+        detail = gpu.name
+        extra = []
+        if gpu.memory_mb and gpu.vendor != "apple":
+            extra.append(f"메모리 {gpu.memory_mb / 1024:.0f}GB")
+        if gpu.driver:
+            extra.append(f"드라이버 {gpu.driver}")
+        parts.append(detail + (f" ({', '.join(extra)})" if extra else ""))
+    if len(parts) == 1:
+        parts.append(hardware.cpu or "그래픽카드 없음")
+    return " · ".join(parts)
 
 
 def cmd_status(_args) -> int:
@@ -133,11 +181,22 @@ def cmd_status(_args) -> int:
     print(f"  저장 폴더: {paths.data_dir()}")
     ffmpeg = audio.find_tool("ffmpeg")
     print(f"  ffmpeg: {ffmpeg or '없음 — 설치가 필요합니다'}")
+    hardware = accel.detect_hardware()
+    print(f"  이 컴퓨터: {describe_hardware(hardware)}")
+    try:
+        plan = accel.choose_plan(hardware)
+    except accel.UnsupportedComputer as error:
+        print(f"  실행 방식: {error}")
+        return 1
+    print(f"  실행 방식: {plan.label}" + (f" — {plan.note}" if plan.note else ""))
     for env in envs.ENGINE_ENVS.values():
         if not env.is_installed():
             state = "설치 안 됨"
-        elif not env.is_up_to_date():
-            state = "설치됨 (업데이트 필요 — install 을 다시 실행하세요)"
+        elif not env.is_up_to_date(plan.env_extra):
+            if env.installed_extra() != plan.env_extra:
+                state = "설치됨 (이 컴퓨터의 그래픽카드에 맞게 다시 받아야 함 — install 을 다시 실행하세요)"
+            else:
+                state = "설치됨 (업데이트 필요 — install 을 다시 실행하세요)"
         else:
             state = "설치됨"
         print(f"  AI 엔진 {env.name}: {state}")
@@ -146,8 +205,11 @@ def cmd_status(_args) -> int:
 
 def cmd_install(args) -> int:
     env = envs.get_env(args.engine)
-    print(f"{env.name} 환경을 만듭니다 (처음에는 1GB 이상 내려받습니다)…", file=sys.stderr)
-    envs.install(env, on_output=(lambda line: print("  " + line, file=sys.stderr)) if args.verbose else None)
+    plan = accel.current_plan() if args.device == "auto" else accel.forced_plan(args.device)
+    size = "3GB 이상" if plan.env_extra == "cuda" else "1GB 이상"
+    print(f"{env.name} 환경을 만듭니다 — 실행 방식: {plan.label} (처음에는 {size} 내려받습니다)…", file=sys.stderr)
+    envs.install(env, on_output=(lambda line: print("  " + line, file=sys.stderr)) if args.verbose else None,
+                 extra=plan.env_extra)
     print(f"완료: {env.env_dir}", file=sys.stderr)
     return 0
 
@@ -171,10 +233,10 @@ def cmd_transcribe(args) -> int:
     recognition = recognition_from_args(args, preset.recognition if preset else None)
     lists = textlists.load_text_lists()
     request = TranscribeRequest(
-        media=media, language=args.language, start=args.start, end=args.end, device=args.device,
-        recognition=recognition,
+        media=media, language=args.language, translate=args.translate, start=args.start, end=args.end,
+        device=args.device, recognition=recognition,
     )
-    printer = ProgressPrinter()
+    printer = ProgressPrinter(translate=args.translate)
     transcript = transcribe(request, on_event=printer)
     cleanup_notes(transcript, options)
 
@@ -455,15 +517,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_install = sub.add_parser("install", help="AI 엔진 환경 만들기")
     p_install.add_argument("engine", choices=sorted(envs.ENGINE_ENVS))
     p_install.add_argument("-v", "--verbose", action="store_true", help="설치 과정 자세히 보기")
+    p_install.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
+                           help="개발·시험용. 기본(auto): 이 컴퓨터에 맞는 부품만 받음 (Windows + NVIDIA 는 그래픽카드용)")
     p_install.set_defaults(func=cmd_install)
 
     p_tr = sub.add_parser("transcribe", help="영상·오디오 파일 → SRT 자막")
     p_tr.add_argument("media", help="영상 또는 오디오 파일")
     p_tr.add_argument("-o", "--output", help="저장할 SRT 경로 (기본: 원본과 같은 폴더, 원본이름.srt)")
-    p_tr.add_argument("--language", type=parse_language, default=None, help="언어 코드 (ko, en, ja …). 기본: 자동 감지")
+    p_tr.add_argument("--language", type=parse_language, default=None,
+                      help="말소리의 언어 코드 (ko, en, ja …). 기본: 자동 감지")
+    p_tr.add_argument("--translate", action="store_true",
+                      help="영어 번역 자막 (영어로만 번역됨. 시간은 단어가 아니라 문장 단위)")
     p_tr.add_argument("--start", type=parse_time, help="이 시간부터만 (예: 1:30)")
     p_tr.add_argument("--end", type=parse_time, help="이 시간까지만 (예: 2:00)")
-    p_tr.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
+    p_tr.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"],
                       help="개발·시험용. 기본(auto): 컴퓨터에 맞춰 자동 (SPEC.md 3장)")
     p_tr.add_argument("--json", help="인식 결과(단어별 시간)를 JSON 으로도 저장 (rebuild 로 다시 쓸 수 있음)")
     add_preset_argument(p_tr)
@@ -537,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
     except SettingsError as error:
         print(f"오류: {error}", file=sys.stderr)
         return 1
-    except (TranscribeError, envs.EngineEnvError) as error:
+    except (TranscribeError, envs.EngineEnvError, accel.UnsupportedComputer) as error:
         print(f"오류: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

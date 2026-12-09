@@ -3,8 +3,12 @@
 # 앱이 사용자 컴퓨터에 이 환경을 만들 때 쓰는 "설치 목록"이다. 앱 자체 환경과는 완전히 별개다.
 #   - 버전은 uv.lock 에 고정되어 있어, 누구 컴퓨터에서나 같은 버전이 설치된다.
 #   - 버전을 올릴 때: 이 폴더에서 `uv lock --upgrade-package whisperx` → 자동 테스트·실제 실행 확인.
-#   - Windows NVIDIA 가속(CUDA용 torch)은 4단계(그래픽카드 자동 감지)에서 추가한다.
-#     지금은 Windows도 CPU로 실행한다.
+#
+# 부품 묶음 (4단계, engine/accel.py 가 컴퓨터에 맞춰 자동으로 고른다 — 사용자가 고르는 화면 없음):
+#   - 기본 (묶음 없음 = cpu): Mac(그래픽카드 가속 포함), Windows(AMD·Intel·그래픽카드 없음). torch 는 PyPI 것.
+#   - cuda: Windows + NVIDIA 그래픽카드. torch 를 CUDA 12.8용(download.pytorch.org)으로 받는다 (약 3GB 더 큼).
+#     받아 적기 부품(CTranslate2)은 이 torch 에 들어 있는 cuBLAS·cuDNN 을 함께 쓴다 (workers/whisperx_worker.py).
+#   cpu·cuda 는 함께 고를 수 없다 (conflicts). 둘 다 안 고르면 cpu 와 같다.
 [project]
 name = "clipcaption-env-whisperx"
 version = "1"
@@ -13,11 +17,26 @@ dependencies = [
     "whisperx==3.8.6",
 ]
 
+[project.optional-dependencies]
+cpu = ["torch==2.8.0", "torchaudio==2.8.0", "torchvision==0.23.0"]
+cuda = ["torch==2.8.0", "torchaudio==2.8.0", "torchvision==0.23.0"]
+
 [tool.uv]
 package = false
+conflicts = [[{ extra = "cpu" }, { extra = "cuda" }]]
 # 지원하는 컴퓨터만 계산한다: Apple Silicon Mac, 64비트 Windows (+ 자동 테스트용 Linux)
 environments = [
     "sys_platform == 'darwin' and platform_machine == 'arm64'",
     "sys_platform == 'win32' and platform_machine == 'AMD64'",
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128", extra = "cuda", marker = "sys_platform == 'win32'" }]
+torchaudio = [{ index = "pytorch-cu128", extra = "cuda", marker = "sys_platform == 'win32'" }]
+torchvision = [{ index = "pytorch-cu128", extra = "cuda", marker = "sys_platform == 'win32'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

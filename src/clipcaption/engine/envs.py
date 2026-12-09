@@ -65,9 +65,16 @@ class EngineEnv:
         """설치가 끝까지 완료된 적이 있는가 (중간에 실패했으면 False)"""
         return self.python.is_file() and self._marker() is not None
 
-    def is_up_to_date(self) -> bool:
+    def installed_extra(self) -> str | None:
+        """설치할 때 고른 부품 묶음 (Windows NVIDIA 는 "cuda", 그 밖은 None — engine/accel.py)"""
+        marker = self._marker() or {}
+        return marker.get("extra") or None
+
+    def is_up_to_date(self, extra: str | None = None) -> bool:
+        """설치된 환경이 지금 정의(버전)·이 컴퓨터에 맞는 부품 묶음(extra)과 같은가"""
         marker = self._marker()
-        return self.is_installed() and marker is not None and marker.get("lock_hash") == self.lock_hash()
+        return (self.is_installed() and marker is not None and marker.get("lock_hash") == self.lock_hash()
+                and self.installed_extra() == (extra or None))
 
 
 WHISPERX = EngineEnv("whisperx")
@@ -112,18 +119,22 @@ def uv_environment(env: EngineEnv) -> dict[str, str]:
     return environ
 
 
-def install_command(env: EngineEnv, uv: Path) -> list[str]:
-    return [
+def install_command(env: EngineEnv, uv: Path, extra: str | None = None) -> list[str]:
+    command = [
         str(uv), "sync",
         "--project", str(env.definition_dir),
         "--frozen",      # uv.lock 에 적힌 버전 그대로
         "--no-config",   # 사용자 컴퓨터의 uv 설정 파일에 영향받지 않게
         "--no-dev",
     ]
+    if extra:  # 이 컴퓨터에 맞는 부품 묶음 (Windows NVIDIA: "cuda" → CUDA용 torch). 없으면 기본(CPU용)
+        command += ["--extra", extra]
+    return command
 
 
-def install(env: EngineEnv, on_output: Callable[[str], None] | None = None) -> None:
-    """엔진 환경을 만든다 (이미 있으면 정의에 맞게 고친다). 중간에 실패하면 다시 부르면 이어서 된다."""
+def install(env: EngineEnv, on_output: Callable[[str], None] | None = None, extra: str | None = None) -> None:
+    """엔진 환경을 만든다 (이미 있으면 정의에 맞게 고친다). 중간에 실패하면 다시 부르면 이어서 된다.
+    extra: 이 컴퓨터에 맞는 부품 묶음 (engine/accel.py 의 RunPlan.env_extra — 설치 화면은 자동으로 정한다)."""
     uv = find_uv()
     if uv is None:
         raise EngineEnvError("설치 도구(uv)를 찾을 수 없습니다.")
@@ -131,7 +142,7 @@ def install(env: EngineEnv, on_output: Callable[[str], None] | None = None) -> N
     (env.env_dir / INSTALLED_MARKER).unlink(missing_ok=True)
 
     process = subprocess.Popen(
-        install_command(env, uv),
+        install_command(env, uv, extra),
         env=uv_environment(env),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -154,5 +165,5 @@ def install(env: EngineEnv, on_output: Callable[[str], None] | None = None) -> N
 
     if not env.python.is_file():
         raise EngineEnvError(f"{env.name} 환경을 만들었지만 파이썬을 찾을 수 없습니다: {env.python}")
-    marker = {"engine": env.name, "lock_hash": env.lock_hash()}
+    marker = {"engine": env.name, "lock_hash": env.lock_hash(), "extra": extra or None}
     (env.env_dir / INSTALLED_MARKER).write_text(json.dumps(marker, indent=2), encoding="utf-8")

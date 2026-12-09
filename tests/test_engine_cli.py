@@ -2,10 +2,12 @@
 
 import argparse
 import io
+import json
+from pathlib import Path
 
 import pytest
 
-from clipcaption.engine import cli
+from clipcaption.engine import accel, cli, envs
 from clipcaption.engine.transcript import Segment, Transcript, Word
 
 
@@ -471,3 +473,104 @@ def test_transcribe_help_has_no_accuracy_option(capsys):
         cli.build_parser().parse_args(["transcribe", "--help"])
     help_text = capsys.readouterr().out
     assert "--sensitivity" in help_text and "--accuracy" not in help_text and "정확도" not in help_text
+
+
+# ── 4단계: 이 컴퓨터의 실행 방식, 영어 번역 ──
+
+NVIDIA_PC = accel.Hardware(os="windows", arch="x86_64", gpus=(
+    accel.Gpu(vendor="nvidia", name="NVIDIA GeForce RTX 4070", memory_mb=12282, driver="572.16", compute=8.9, index=0),))
+
+
+def test_status_shows_computer_and_plan(data_dir, monkeypatch, capsys):
+    monkeypatch.setattr(accel, "detect_hardware", lambda: NVIDIA_PC)
+    assert cli.main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert "이 컴퓨터: Windows · NVIDIA GeForce RTX 4070 (메모리 12GB, 드라이버 572.16)" in out
+    assert "실행 방식: 그래픽카드 가속 (NVIDIA GeForce RTX 4070)" in out
+
+
+def test_status_asks_to_reinstall_when_gpu_parts_do_not_match(data_dir, monkeypatch, capsys):
+    """CPU용으로 설치했는데 NVIDIA 그래픽카드가 생긴 경우 (SPEC.md 3장: 그래픽카드를 바꾸면 다시 받음)"""
+    env = envs.WHISPERX
+    env.python.parent.mkdir(parents=True, exist_ok=True)
+    env.python.write_text("")
+    (env.env_dir / envs.INSTALLED_MARKER).write_text(json.dumps({"lock_hash": env.lock_hash(), "extra": None}))
+    monkeypatch.setattr(accel, "detect_hardware", lambda: NVIDIA_PC)
+    cli.main(["status"])
+    assert "그래픽카드에 맞게 다시 받아야 함" in capsys.readouterr().out
+    monkeypatch.setattr(accel, "detect_hardware", lambda: accel.Hardware(os="windows", arch="x86_64"))
+    cli.main(["status"])
+    out = capsys.readouterr().out
+    assert "whisperx: 설치됨\n" in out and "CPU로 실행" in out
+
+
+def test_status_on_intel_mac(data_dir, monkeypatch, capsys):
+    monkeypatch.setattr(accel, "detect_hardware", lambda: accel.Hardware(os="mac", arch="x86_64", cpu="Intel Core i7"))
+    assert cli.main(["status"]) == 1
+    assert "지원하지 않는 기기" in capsys.readouterr().out
+
+
+def test_install_picks_parts_for_this_computer(data_dir, monkeypatch, capsys):
+    seen = {}
+    monkeypatch.setattr(envs, "install", lambda env, on_output=None, extra=None: seen.update(extra=extra))
+    monkeypatch.setattr(accel, "current_plan", lambda: accel.choose_plan(NVIDIA_PC))
+    assert cli.main(["install", "whisperx"]) == 0
+    assert seen["extra"] == "cuda" and "그래픽카드 가속" in capsys.readouterr().err
+    monkeypatch.setattr(accel, "current_plan", lambda: accel.mac_plan("Apple M5"))
+    cli.main(["install", "whisperx"])
+    assert seen["extra"] is None
+    cli.main(["install", "whisperx", "--device", "cpu"])
+    assert seen["extra"] is None
+
+
+def test_install_command_adds_extra():
+    command = envs.install_command(envs.WHISPERX, Path("uv"), "cuda")
+    assert command[-2:] == ["--extra", "cuda"] and "--frozen" in command
+    assert "--extra" not in envs.install_command(envs.WHISPERX, Path("uv"))
+
+
+def test_progress_printer_shows_plan_and_cpu_notice():
+    stream = io.StringIO()
+    printer = cli.ProgressPrinter(stream)
+    printer({"event": "plan", "label": "CPU로 실행 — 느릴 수 있음", "accelerated": False,
+             "note": "AMD 그래픽카드에는 CPU와 같은 결과를 내는 가속 방법이 없어 CPU로 실행합니다"})
+    printer({"event": "warning", "code": "gpu_fallback", "stage": "align", "device": "cuda", "message": "CUDA error"})
+    text = stream.getvalue()
+    assert "실행 방식: CPU로 실행" in text and "AMD 그래픽카드" in text and accel.SLOW_NOTE in text
+    assert "단어 시간 맞추기을(를) 그래픽카드로 하지 못해 CPU로 합니다" in text and "CUDA error" in text
+    stream = io.StringIO()
+    cli.ProgressPrinter(stream)({"event": "plan", "label": "그래픽카드 가속 (Apple M5)", "accelerated": True, "note": ""})
+    assert accel.SLOW_NOTE not in stream.getvalue()
+
+
+def test_progress_printer_translation_texts():
+    stream = io.StringIO()
+    printer = cli.ProgressPrinter(stream, translate=True)
+    printer({"event": "stage", "stage": "transcribe"})
+    printer({"event": "info", "task": "translate", "language": "en", "source_language": "ko", "device": "mps",
+             "align_device": "cpu", "aligned": False, "align_error": "translated"})
+    text = stream.getvalue()
+    assert "영어로 번역하며 받아 적는 중" in text
+    assert "언어: ko → 영어 번역" in text and "문장 단위" in text and "받아 적기 그래픽카드(Mac)" in text
+
+
+def test_transcribe_translate_flag(tmp_path, monkeypatch, capsys):
+    media = tmp_path / "게임 방송.mp4"
+    media.write_bytes(b"")
+    seen = {}
+
+    def fake_transcribe(request, on_event=None):
+        seen["request"] = request
+        words = []  # 번역은 단어 시간이 없다 → 문장 시간을 글자 수로 나눔
+        return Transcript("en", [Segment(1.0, 3.0, "Is this the way?", words)], "whisperx", "large-v3", False,
+                          {"task": "translate", "source_language": "ko"})
+
+    monkeypatch.setattr(cli, "transcribe", fake_transcribe)
+    assert cli.main(["transcribe", str(media), "--language", "ko", "--translate"]) == 0
+    assert seen["request"].translate and seen["request"].language == "ko"
+    srt = (tmp_path / "게임 방송.srt").read_text(encoding="utf-8")
+    assert srt == "1\n00:00:01,000 --> 00:00:03,000\nIs this the way?\n"
+
+
+def test_timing_text_for_translation():
+    assert "문장 단위" in cli.timing_text({"aligned": False, "align_error": "translated"})
