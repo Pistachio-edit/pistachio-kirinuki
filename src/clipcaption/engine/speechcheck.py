@@ -25,6 +25,13 @@ AI 를 다시 돌리지 않고 바꿀 수 있다 (rebuild, 9단계 미리보기)
   4. 받아 적은 문장과 시간이 겹치는 후보(같은 소리를 다르게 들은 것), 2초 안에 같은 말이 이미 있는 후보를 빼고
      (긴 문장은 후보 앞뒤 2초 안의 낱말만 비교한다)
      (후보끼리는 말소리가 더 분명한 것부터), 남은 후보를 더한다 (빠졌던 짧은 외침 "와우!", "헤이!" 등).
+     겹침은 낱말끼리 본다 — 받아 적은 문장의 낱말 사이 빈틈에 든 후보는 그 문장에 넣는다. Whisper 는 같은 말을
+     끊고 다시 읽으면 되풀이한 말을 빼고 한 번만 적는다 ("오늘 제가 [멈춤] 오늘 제가 들려드릴…" → "오늘 제가
+     들려드릴…", 6단계 사용자 대본용 영상). 그런 후보와 8음절 이상의 긴 후보는 '같은 말'이어도 넣는다 (다시 읽은 것).
+  5. (목소리 크기가 있을 때 — engine/voice.py) 받아 적은 문장 끝·처음에 소리가 없는 곳에 몰아 붙인 낱말을 뺀다:
+     그 자리에 목소리가 없고, 정렬이 말이 안 되게 빠르거나(초당 15음절 넘게) 정렬 점수가 낮은(0.2 미만) 낱말.
+     Whisper 가 끊긴 말 뒤에 다시 읽은 말까지 적어 두면 정렬이 그 낱말들을 문장 끝의 조용한 곳에 몰아 넣는다
+     ("사람이 정말 무협지 속 만독불침처럼" — "만독불침처럼"은 끊긴 뒤 다시 읽을 때 말함: 0.2초에 6음절, 소리 없음).
 
 예전(4단계까지) 인식 결과에는 말소리 확률·후보가 없다 → 아무것도 바꾸지 않는다.
 """
@@ -37,7 +44,8 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
 from clipcaption.engine.textclean import is_syllable_char
-from clipcaption.engine.transcript import Segment, Transcript
+from clipcaption.engine.transcript import Segment, Transcript, Word
+from clipcaption.engine.voice import Levels, unvoiced, voiced_seconds
 
 NO_SPEECH = 0.1  # 문장 자리에서 말소리일 확률이 이보다 낮으면 말소리가 없는 곳 (테스트 영상: "됐다" 0.02)
 LOW_SPEECH = 0.5  # 지어낸 말 목록에 있는 글은 말소리일 확률이 이보다 낮으면 받아 적은 문장이라도 뺀다
@@ -61,6 +69,14 @@ REPLACE_RANGE = 15.0  # 의심스러운 문장의 앞뒤 이 초 안에서 같�
 OTHER_LANGUAGE = 0.5
 REPLACE_TEXT = 0.85  # 바꿀 때는 글이 이만큼 같아야 한다 (다시 들은 글이 다르면 어느 쪽이 맞는지 모른다)
 DUPLICATE_RANGE = 2.0  # 받아 적은 문장과 이 초 안에 있는 같은 말 후보는 같은 말을 두 번 들은 것
+# 이만큼 긴 후보는 가까이에 같은 말이 있어도 넣는다 — 같은 문장을 다시 읽은 것 (6단계 사용자 대본용 영상: "전갈독의 주요
+# 성분은 단백질입니다."를 두 번 읽음). 게임 방송에서 '같은 말'로 뺀 후보는 모두 4음절 이하의 짧은 외침("우와!", "헉!")
+REPEAT_UNITS = 8
+WORD_OVERLAP = 0.01  # 후보 낱말과 받아 적은 낱말이 이 초보다 길게 겹치면 같은 소리를 다르게 들은 것 ("컸네" ↔ "큰일이네")
+# 소리가 없는 곳에 몰아 붙인 낱말 (5) — 정렬이 초당 이보다 빠르거나 점수가 이보다 낮고, 그 자리에 목소리가 없을 때
+UNVOICED_RATE = 15.0
+UNVOICED_SCORE = 0.2
+SENTENCE_MARKS = ".?!。？！…"
 
 # Whisper 가 말소리 없이 지어내는 말 (유튜브·뉴스 자막에서 배운 것). 글자만 비교한다 (띄어쓰기·부호·대소문자 무시).
 # STRONG: 이 글이 들어 있으면 지어낸 말. COMMON: 실제로도 흔히 하는 말이라 의심스러울 때만 (글 전체가 이것일 때).
@@ -74,7 +90,9 @@ HALLUCINATIONS_STRONG: dict[str, tuple[str, ...]] = {
     "zh": ("请不吝点赞", "订阅", "字幕由", "感谢观看", "明镜与点点"),
 }
 HALLUCINATIONS_COMMON: dict[str, tuple[str, ...]] = {
-    "ko": ("감사합니다", "고맙습니다", "수고하셨습니다", "안녕하세요", "고마워", "다음시간에", "끝까지봐주셔서감사합니다"),
+    # "안녕히계세요"·"날씨였습니다": 사용자 대본용 영상(녹음 원본)의 숨소리 자리에 다시 듣기 후보로 나옴 (no_speech_prob 0.95 이상)
+    "ko": ("감사합니다", "고맙습니다", "수고하셨습니다", "안녕하세요", "고마워", "다음시간에", "끝까지봐주셔서감사합니다",
+           "안녕히계세요", "안녕히가세요", "날씨였습니다"),
     "en": ("thankyou", "thanks", "bye", "you"),
     "ja": ("ありがとうございました", "ありがとうございます"),
     "zh": ("谢谢", "谢谢观看"),
@@ -264,8 +282,10 @@ class Selection:
     no_speech: list[Segment] = field(default_factory=list)  # 말소리가 없는 곳이라 뺀 문장
     hallucinations: list[Segment] = field(default_factory=list)  # 지어낸 말이라 뺀 문장
     replaced: list[tuple[Segment, Segment]] = field(default_factory=list)  # (시간이 틀린 문장, 대신 쓴 후보)
-    added: list[Segment] = field(default_factory=list)  # 빠졌던 말이라 더한 후보 (바꾼 것은 빼고)
+    added: list[Segment] = field(default_factory=list)  # 빠졌던 말이라 더한 후보 (바꾼 것은 빼고, 문장에 넣은 것 포함)
     rejected: list[tuple[Segment, str]] = field(default_factory=list)  # 쓰지 않은 후보와 이유
+    unvoiced: list[Word] = field(default_factory=list)  # 소리가 없는 곳에 몰아 붙어 있어 뺀 낱말
+    retakes: list[tuple[Segment, list[Segment]]] = field(default_factory=list)  # (받아 적은 문장, 대신 쓴 다시 읽기 조각들)
 
 
 def _start(segment: Segment) -> float:
@@ -277,9 +297,15 @@ def select_segments(transcript: Transcript) -> Selection:
     """자막에 쓸 문장을 고른다 (시간 순서)."""
     language = transcript.language
     main = [s for s in transcript.segments if not s.relisten]
-    candidates = [s for s in transcript.segments if s.relisten]
+    candidates = [s for s in transcript.segments if s.relisten and s.retake_of is None]
+    pieces: dict[float, list[Segment]] = {}  # 받아 적은 문장 시작 시각 → 다시 읽기 조각들 (6)
+    for seg in transcript.segments:
+        if seg.relisten and seg.retake_of is not None:
+            pieces.setdefault(round(seg.retake_of, 3), []).append(seg)
     result = Selection(segments=[])
 
+    joiner = "" if transcript.joins_without_spaces else " "
+    levels = Levels(transcript.voice) if transcript.voice is not None else None
     kept: list[Segment] = []
     for seg in main:
         if no_speech(seg):
@@ -287,7 +313,27 @@ def select_segments(transcript: Transcript) -> Selection:
         elif is_hallucination(seg, language, candidate=False) and (speech_prob(seg) or 0.0) < LOW_SPEECH:
             result.hallucinations.append(seg)
         else:
-            kept.append(seg)
+            trimmed = seg
+            if levels is not None:
+                trimmed, dropped = drop_unvoiced_edges(seg, levels, joiner)
+                result.unvoiced.extend(dropped)
+            parts = pieces.get(round(seg.start, 3)) if seg.start is not None else None
+            if parts:
+                good = []
+                for part in sorted(parts, key=_start):
+                    problem = candidate_problem(part, language)
+                    if problem:
+                        result.rejected.append((part, problem))
+                    else:
+                        good.append(part)
+                merged = merge_retake(trimmed, good, joiner, levels)
+                if merged:
+                    used, guessed = merged
+                    result.retakes.append((seg, used))
+                    result.unvoiced.extend(guessed)
+                    kept.extend(used)
+                    continue
+            kept.append(trimmed)
 
     usable: list[Segment] = []
     for cand in candidates:
@@ -343,27 +389,167 @@ def select_segments(transcript: Transcript) -> Selection:
     # (같은 소리를 다르게 들은 것 — 5단계 사용자 확인: "컸네" 자리의 "큰일이네", "어 뛰어야 된대" 자리의
     # "어떻게 하던데?"는 없는 말). 후보끼리도 같다 — 말소리가 더 분명한 후보부터 넣는다 ("오!"가 1.6초 간격으로 두 번).
     taken = list(kept) + [c for _s, c in result.replaced]
+    inserts: dict[int, list[Segment]] = {}  # id(문장) → 그 문장의 낱말 사이 빈틈에 넣을 후보들
     for cand in sorted((c for c in usable if id(c) not in used), key=lambda c: -(speech_prob(c) or 0.0)):
         c_start, c_end = segment_span(cand)
         text = normalize(cand.text)
+        repeat = spoken_units(cand.text) >= REPEAT_UNITS
         problem = None
+        inside = None
         for seg in taken:
             span = segment_span(seg)
             if span is None:
                 continue
             if span[0] < c_end and c_start < span[1]:
-                problem = "overlap"
-                break
-            if (span[0] - DUPLICATE_RANGE <= c_end and c_start <= span[1] + DUPLICATE_RANGE
+                # 다시 들은 후보끼리는 시간이 겹치면 같은 소리. 받아 적은 문장과 다시 읽기 조각(받아 적은 문장 대신 쓴 것)은
+                # 낱말끼리 겹칠 때만 (조각 사이·뒤의 빈틈에 든 후보는 다른 말 — "독의 양 [끊김] 양과 농도도…").
+                # 낱말 시간이 없으면(단어 시간 맞추기 모델이 없는 언어) 빈틈을 알 수 없으니 겹친 것으로 본다
+                if ((seg.relisten and seg.retake_of is None) or not (_timed_words(cand) and _timed_words(seg))
+                        or words_overlap(cand, seg)):
+                    problem = "overlap"
+                    break
+                inside = seg  # 받아 적은 문장의 낱말 사이 빈틈 — Whisper 가 되풀이한 말을 빼고 적은 자리
+                continue
+            if (not repeat and span[0] - DUPLICATE_RANGE <= c_end and c_start <= span[1] + DUPLICATE_RANGE
                     and same_words(text_near(seg, c_start, c_end), text)):
                 problem = "duplicate"
                 break
         if problem:
             result.rejected.append((cand, problem))
-        else:
-            result.added.append(cand)
-            taken.append(cand)
+            continue
+        result.added.append(cand)
+        if inside is not None:
+            inserts.setdefault(id(inside), []).append(cand)
+        taken.append(cand)
     result.added.sort(key=_start)
 
-    result.segments = sorted(kept + [c for _s, c in result.replaced] + result.added, key=_start)
+    inserted = {id(c) for extra in inserts.values() for c in extra}
+    chosen = [_with_inserts(s, inserts.get(id(s), []), joiner) for s in kept + [c for _s, c in result.replaced]]
+    result.segments = sorted(chosen + [c for c in result.added if id(c) not in inserted], key=_start)
     return result
+
+
+RETAKE_SIMILAR = 0.5  # 다시 읽기 조각의 낱말과 받아 적은 낱말이 이만큼 비슷하면 같은 낱말 ("독..." ↔ "돕구,")
+
+
+def merge_retake(segment: Segment, pieces: list[Segment], joiner: str,
+                 levels: Levels | None = None) -> tuple[list[Segment], list[Word]] | None:
+    """받아 적은 문장 대신 다시 읽기 조각들을 쓸 수 있으면 (그 조각들, 뺀 낱말) (6): 문장의 낱말이 조각에 모두 (차례대로)
+    있고 조각에 더 있는 낱말(되풀이해 읽은 말)이 있을 때. 같은 낱말은 받아 적은 글자를 쓴다 (조각은 짧아서 잘못 듣기
+    쉬움 — "독..."을 "돕구,"로) — 시간은 조각의 것 (낱말 하나를 두 번 읽은 곳에 늘여 붙이지 않았음).
+    문장 처음·끝 낱말 하나는 조각에 없어도 된다: 끊긴 곳에 늘여 붙인, 말하지 않은 낱말 ("…하는 야망이..." — 실제로는
+    "…하는"에서 끊고 "그들의 힘을…"부터 다시 읽음).
+    조각 처음·끝에 더 들은 낱말이 그 자리 목소리에 비해 너무 길면 뺀다: 끊긴 소리에 Whisper 가 지어 붙인 말
+    ("야망이 [반… 끊김]"의 0.14초 소리를 "발생합니다"로) — 받아 적은 문장에 있던 낱말은 빼지 않는다"""
+    words = list(segment.words)
+    if not pieces or not words or any(not w.has_time for w in words):
+        return None
+    flat = [(n, k, w) for n, piece in enumerate(pieces) for k, w in enumerate(piece.words) if w.has_time]
+    if not flat:
+        return None
+    a = [normalize(w.text) for w in words]
+    b = [normalize(w.text) for _n, _k, w in flat]
+    texts: dict[tuple[int, int], str] = {}  # (조각, 낱말) → 받아 적은 글자
+    missing: list[int] = []
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal" or (tag == "replace" and i2 - i1 == j2 - j1 and all(
+                SequenceMatcher(None, unicodedata.normalize("NFD", a[i]), unicodedata.normalize("NFD", b[j])).ratio()
+                >= RETAKE_SIMILAR for i, j in zip(range(i1, i2), range(j1, j2)))):  # 한글은 자모로 비교
+            for i, j in zip(range(i1, i2), range(j1, j2)):
+                texts[(flat[j][0], flat[j][1])] = words[i].text
+        elif tag in ("replace", "delete"):
+            missing.extend(range(i1, i2))
+    if len(missing) > 1 or (missing and missing[0] not in (0, len(words) - 1)):
+        return None
+    guessed: set[tuple[int, int]] = set()
+    if levels is not None:
+        for n, piece in enumerate(pieces):
+            keys = [(n, k) for k, w in enumerate(piece.words) if w.has_time]
+            span = segment_span(piece)
+            for edge in (keys, keys[::-1]):  # 처음부터, 끝부터
+                for key in edge:
+                    if key in texts or key in guessed or not _guessed_word(piece.words[key[1]], levels, span):
+                        break
+                    guessed.add(key)
+    if len(texts) + len(guessed) == len(flat):
+        return None  # 더 들은 말이 없다 — 받아 적은 그대로
+    result = []
+    for n, piece in enumerate(pieces):
+        new_words = [Word(texts.get((n, k), w.text), w.start, w.end, w.score, w.vad)
+                     for k, w in enumerate(piece.words) if w.has_time and (n, k) not in guessed]
+        if not new_words:
+            continue
+        result.append(Segment(new_words[0].start, new_words[-1].end, joiner.join(w.text for w in new_words),
+                              new_words, piece.vad, True, dict(piece.confidence), piece.retake_of))
+    return result, [pieces[n].words[k] for n, k in sorted(guessed)]
+
+
+def _guessed_word(word: Word, levels: Levels, span: tuple[float, float] | None) -> bool:
+    """말이 안 되게 빠르고(초당 UNVOICED_RATE 음절 넘게) 정렬 점수가 낮은데, 그 자리 목소리도 그 음절을 말하기에
+    너무 짧은 낱말 — 끊긴 소리에 지어 붙인 말"""
+    if span is None or word.score is None or word.score >= UNVOICED_SCORE:
+        return False
+    units = spoken_units(word.text)
+    if units / max(word.end - word.start, 1e-3) <= UNVOICED_RATE:
+        return False
+    voiced = voiced_seconds(levels, word.start, word.end, span)
+    return voiced is not None and voiced < units / UNVOICED_RATE
+
+
+def words_overlap(a: Segment, b: Segment) -> bool:
+    """두 문장의 낱말이 시간에서 겹치는가 (WORD_OVERLAP 초보다 길게)"""
+    return any(min(x.end, y.end) - max(x.start, y.start) > WORD_OVERLAP
+               for x in _timed_words(a) for y in _timed_words(b))
+
+
+def _with_inserts(segment: Segment, extra: list[Segment], joiner: str) -> Segment:
+    """문장의 낱말 사이 빈틈에 후보들의 낱말을 시간 순서로 넣은 문장"""
+    if not extra:
+        return segment
+    last = segment.start or 0.0
+    keyed = []
+    for k, w in enumerate(segment.words):
+        last = w.start if w.has_time else last
+        keyed.append((last, 0, k, w))
+    for n, cand in enumerate(extra, start=1):
+        keyed.extend((w.start, n, k, w) for k, w in enumerate(_timed_words(cand)))
+    words = [w for _t, _n, _k, w in sorted(keyed, key=lambda x: (x[0], x[1], x[2]))]
+    timed = [w for w in words if w.has_time]
+    vads = [v for v in [segment.vad] + [c.vad for c in extra] if v is not None]
+    return Segment(min(w.start for w in timed), max(w.end for w in timed), joiner.join(w.text for w in words), words,
+                   max(vads) if vads else None, segment.relisten, dict(segment.confidence))
+
+
+def drop_unvoiced_edges(segment: Segment, levels: Levels, joiner: str) -> tuple[Segment, list[Word]]:
+    """문장 끝·처음의 소리가 없는 곳에 몰아 붙인 낱말을 뺀다 (처리 5). (남은 문장, 뺀 낱말)"""
+    words = list(segment.words)
+    span = segment_span(segment)
+    if span is None or len(_timed_words(segment)) < 2:
+        return segment, []
+
+    def gone(word: Word) -> bool:
+        if not word.has_time:
+            return False
+        rate = spoken_units(word.text) / max(word.end - word.start, 1e-3)
+        low = word.score is not None and word.score < UNVOICED_SCORE
+        return (rate > UNVOICED_RATE or low) and unvoiced(levels, word.start, word.end, span)
+
+    first, last = 0, len(words)
+    while last > first and gone(words[last - 1]):
+        last -= 1
+    while first < last and gone(words[first]):
+        first += 1
+    kept = words[first:last]
+    if len(kept) == len(words) or not any(w.has_time for w in kept):
+        return segment, []
+    dropped = words[:first] + words[last:]
+    if last < len(words):
+        # 문장 끝 부호는 남은 마지막 낱말로 옮긴다 ("…만독불침처럼." → "…속.")
+        tail = words[-1].text.rstrip(SENTENCE_MARKS)
+        mark = words[-1].text[len(tail):]
+        if mark and kept[-1].text and kept[-1].text[-1] not in SENTENCE_MARKS:
+            kept[-1] = Word(kept[-1].text + mark, kept[-1].start, kept[-1].end, kept[-1].score, kept[-1].vad)
+    timed = [w for w in kept if w.has_time]
+    trimmed = Segment(min(w.start for w in timed), max(w.end for w in timed), joiner.join(w.text for w in kept), kept,
+                      segment.vad, segment.relisten, dict(segment.confidence))
+    return trimmed, dropped

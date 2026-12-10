@@ -17,11 +17,17 @@
      따로 다시 받아 적는다. Whisper 는 긴 묶음에서 짧은 외침("헉!", "와우!")을 빼먹거나 문장 시간을 엉뚱하게
      표시할 때가 있는데("아 그래?"를 10초 일찍), 그 자리만 따로 들으면 찾는다. 결과는 '후보'(relisten)로 표시해
      돌려주고, 쓸지 말지(지어낸 말·다른 언어 거르기, 의심스러운 문장 대신 쓰기)는 앱이 정한다 (engine/speechcheck.py).
+     (6단계) 조용한 곳에서 녹음한 말에서 끊고 다시 읽은 흔적(낱말 하나가 두 번 읽은 곳에 늘어남, 문장 단어 사이에
+     목소리가 있는 긴 빈틈)이 있는 문장은 끊긴 곳마다 나눠 따로 다시 받아 적는다 (retake_of — 아래 '다시 읽기 조각').
   5. 화자 구분 (켰을 때, 5단계) — pyannote 화자 구분 모델로 '누가 언제 말했는지'를 찾는다 (Hugging Face 토큰 필요).
      단어에 화자를 붙이는 일은 앱이 한다 (engine/speakers.py — AI 를 다시 돌리지 않고 바꿀 수 있게).
   6. 단어마다 말소리일 확률(vad)을 적는다 — 앱이 배경음악·효과음만 있는 곳에 지어낸 말을 거른다.
+  7. 목소리 크기(voice) — 0.01초마다 목소리 대역 소리 크기(dB). 앱이 자막 시작·끝을 실제 목소리에 맞추고, 소리가
+     없는 곳에 몰아 붙인 낱말을 뺀다 (6단계 사용자 확인 — engine/voice.py). AI 없이 계산만 한다.
   영어 번역(task "translate"): 2에서 Whisper 가 영어로 옮겨 적는다. 영어 글자와 원래 말소리는 단어가 맞지 않으므로
      3·4를 하지 않고 문장 시간만 쓴다 (SPEC.md 4.1 번역). 원래 말이 영어면 번역할 것이 없으므로 보통처럼 정렬한다.
+  대본 글 맞추기(task "align", 6단계): 받아 적은 뒤 앱이 대본과 맞춰 보고(engine/script.py), 대본 글이 받아 적은 글과
+     다른 조각마다 그 조각을 말한 범위 안에서 3의 정렬 모델로 대본 글의 단어 시간을 맞춘다 (말소리 찾기·받아 적기 없음).
 
 장치 (SPEC.md 3장 — 앱이 컴퓨터에 맞춰 정해서 준다, engine/accel.py):
   받아 적기 device(cpu/cuda/mps), 말소리 찾기 vad_device, 단어 정렬 align_device, 화자 구분 diarize_device.
@@ -46,11 +52,13 @@
     initial_prompt          인식 힌트 문장 (없으면 null. 고급 옵션 '인식 힌트 문장')
     relisten    다시 듣기 (기본 true. 번역에서는 하지 않음)
     diarize     화자 구분 (기본 false). 토큰은 요청 파일이 아니라 환경 변수 HF_TOKEN 으로 받는다 (파일에 남지 않게)
+    pieces      task "align" 일 때만: 맞출 대본 글 [{"start", "end", "text"}, …] (language 는 꼭 줌)
+                → 결과 {"task": "align", "aligned": 정렬 모델을 썼는가, "pieces": [{"ok", "words": [{word, start, end, score}]}]}
 
 표준 출력: 한 줄에 JSON 하나 (앱이 읽는 진행 상황)
     {"event": "stage", "stage": "load_model" | "download_model" | "detect_speech" | "transcribe" | "load_align_model"
-                                | "align" | "relisten" | "diarize"}
-    {"event": "progress", "stage": "transcribe" | "align" | "relisten" | "diarize", "percent": 12.5}
+                                | "align" | "relisten" | "diarize" | "script_align"}
+    {"event": "progress", "stage": "transcribe" | "align" | "relisten" | "diarize" | "script_align", "percent": 12.5}
     {"event": "warning", "code": "gpu_fallback", "stage": "transcribe", "device": "cuda", "message": "..."}
     {"event": "warning", "code": "diarize_unavailable", "reason": "token" | "terms" | "download", "message": "..."}
     {"event": "info", "language": "ko", "device": "cpu", "aligned": true, ...}
@@ -124,6 +132,36 @@ def read_wav(path: Path):
     return np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
 
 
+VOICE_STEP = 0.01  # 목소리 크기: 0.01초마다
+VOICE_WINDOW = 0.025  # 한 값을 재는 소리 조각 길이
+VOICE_BAND = (150.0, 4000.0)  # 목소리 대역 (배경의 낮은 울림·높은 효과음을 덜 넣는다)
+VOICE_BLOCK = 20000  # 한 번에 계산하는 값 수 (긴 영상에서 메모리를 아끼려고)
+
+
+def voice_levels(audio) -> dict:
+    """0.01초마다 목소리 대역 소리 크기(dB, -100~0)를 1바이트(dB + 100)씩 base64 글자로.
+    start = 첫 값의 시각 (소리 조각 가운데). 전체 크기 사인파가 약 -3dB."""
+    import base64
+
+    import numpy as np
+
+    hop, win, nfft = int(SAMPLE_RATE * VOICE_STEP), int(SAMPLE_RATE * VOICE_WINDOW), 512
+    count = 1 + (len(audio) - win) // hop if len(audio) >= win else 0
+    window = np.hanning(win).astype(np.float32)
+    freqs = np.fft.rfftfreq(nfft, 1 / SAMPLE_RATE)
+    band = (freqs >= VOICE_BAND[0]) & (freqs <= VOICE_BAND[1])
+    scale = 2.0 / (nfft * float((window ** 2).sum()))
+    out = np.zeros(count, dtype=np.uint8)
+    for first in range(0, count, VOICE_BLOCK):
+        last = min(count, first + VOICE_BLOCK)
+        index = np.arange(win)[None, :] + hop * np.arange(first, last)[:, None]
+        power = (np.abs(np.fft.rfft(audio[index] * window, nfft)) ** 2)[:, band].sum(axis=1) * scale
+        db = np.clip(10 * np.log10(power + 1e-10), -100, 0)
+        out[first:last] = np.round(db + 100).astype(np.uint8)
+    return {"start": round(win / 2 / SAMPLE_RATE, 4), "step": VOICE_STEP,
+            "levels": base64.b64encode(out.tobytes()).decode("ascii")}
+
+
 def _number(value):
     """JSON 에 넣을 수 있는 숫자 (NaN·무한대는 없음으로)"""
     try:
@@ -165,6 +203,8 @@ def clean_segments(segments: list[dict]) -> list[dict]:
         if seg.get("relisten"):
             item["relisten"] = True
             item.update({key: _number(seg[key]) for key in CONFIDENCE_KEYS if seg.get(key) is not None})
+            if _number(seg.get("retake_of")) is not None:
+                item["retake_of"] = _number(seg["retake_of"])
         cleaned.append(item)
     return cleaned
 
@@ -450,7 +490,7 @@ def load_asr_model(whisperx, request: dict, devices: Devices, settings: dict, la
 
 
 def recognize(whisperx, request: dict, devices: Devices, settings: dict, audio, language, task: str,
-              regions: list | None = None):
+              regions: list | None = None, check_language: bool = True):
     """말소리 찾기 + 받아 적기. 그래픽카드에서 실패하면 CPU 로 처음부터 다시 한다.
     regions 를 주면 말소리 찾기 없이 그 구간들만 하나씩 따로 받아 적고 (다시 듣기 — 진행 단계 이름 relisten),
     긴 말은 그 자리 말소리가 자막 언어인지도 확인한다 (add_language_probs).
@@ -474,7 +514,7 @@ def recognize(whisperx, request: dict, devices: Devices, settings: dict, audio, 
                 on_progress=lambda p: emit("progress", stage=work, percent=round(float(p), 1)),
                 initial_prompt=settings["initial_prompt"], task=task,
             )
-            if regions is not None and task == "transcribe":
+            if regions is not None and task == "transcribe" and check_language:
                 add_language_probs(model, audio, segments, language)
             return chunks, segments, detected, curve
         except Exception as error:
@@ -744,6 +784,220 @@ def relisten(whisperx, request: dict, devices: Devices, settings: dict, audio, l
     return candidates
 
 
+# ── 다시 읽기 조각 (6단계 사용자 확인 — 편집 전 내레이션 녹음) ───────────
+# Whisper 는 같은 말을 끊고 다시 읽으면 한 번만 적는다. 그리고 단어 정렬은 그 낱말 하나를 두 번 읽은 곳 전체에 늘여
+# 붙이거나("흥미진진한 [멈춤] 흥미진진한" → "흥미진진한" 2.3초), 문장 단어 사이에 몇 초씩 빈틈을 둔다("앞서(3:00)
+# 말했듯(3:08)…"). 그 자리를 통째로 다시 들어도 또 한 번만 적으므로(시험), 끊긴 곳(목소리가 없는 곳)마다 나눠서
+# 따로 받아 적는다. 조용한 곳에서 녹음한 말만 본다 — 배경 소리가 큰 게임 방송에서는 끊긴 곳을 알 수 없다.
+RETAKE_QUIET_RISE = 30.0  # 말이 배경보다 이만큼(dB) 클 때만 (앱의 engine/voice.py QUIET_RISE 와 같은 값)
+RETAKE_GAP = 1.5  # 문장 안 단어 사이가 이보다 길고 그 사이에 목소리가 있으면 되풀이한 말을 뺀 것
+RETAKE_GAP_VOICE = 0.3  # 그 사이 목소리가 이 초 이상
+# 낱말 하나 안에 조용한 곳이 RETAKE_LONG_PAUSE 이상이거나, RETAKE_WORD_PAUSE 이상이면서 낱말이 음절에 비해 너무 길면
+# (음절당 RETAKE_SYLLABLE_TIME 초 + RETAKE_WORD_EXTRA 초 이상) 두 번 읽은 곳에 늘여 붙인 것. 보통 낱말에도 받침·된소리
+# 앞에서 입을 닫는 0.15초 안쪽의 조용한 곳이 있다 (사용자 대본용 영상: "잠겨있고" 0.14초 — 낱말 길이는 보통).
+# 늘여 붙인 낱말: "흥미진진한" 2.25초에 0.4초, "중국에서는"("중국에는 아이 중국에서는") 1.69초에 0.2초
+RETAKE_WORD_PAUSE = 0.1
+RETAKE_LONG_PAUSE = 0.3
+RETAKE_SYLLABLE_TIME, RETAKE_WORD_EXTRA = 0.2, 0.5
+RETAKE_WORD_VOICE = 0.05  # 그 조용한 곳 앞뒤로 낱말 안에 목소리가 이 초 이상
+RETAKE_PAUSE = 0.3  # 이보다 긴 조용한 곳에서 나눈다 (늘여 붙인 낱말 안에서는 RETAKE_WORD_PAUSE)
+RETAKE_EDGE = 0.3  # 문장 앞뒤로 이만큼 더 본다 (다른 문장의 낱말까지는 넘지 않음)
+# 그 끝에서도 목소리가 이어지면 조용한 곳(RETAKE_PAUSE)까지 더 본다 — 이만큼까지. 끝을 목소리 한가운데서 자르면
+# 이어 읽은 말이 둘로 갈려 잘못 들린다 ("독의 양과 농도도 제각기 다 다르죠"를 "독의 양" / "양과 농도도…"로)
+RETAKE_EXTEND = 8.0
+RETAKE_MIN_VOICE = 0.3  # 목소리가 이보다 짧은 조각("흥", "아이")은 앞 조각에 붙인다 (혼자 들으면 "음", "안녕")
+RETAKE_PAD = 0.15  # 조각 앞뒤로 조용한 곳을 이만큼까지 넣는다
+
+
+def _voice_values(voice: dict | None):
+    """목소리 크기(voice_levels 결과) → (첫 시각, 간격, dB 목록)"""
+    if not voice or not voice.get("levels"):
+        return None
+    import base64
+
+    raw = base64.b64decode(voice["levels"])
+    return float(voice["start"]), float(voice["step"]), [b - 100 for b in raw]
+
+
+def _percentile(values: list, percent: float) -> float:
+    ordered = sorted(values)
+    k = (len(ordered) - 1) * percent / 100
+    lo = int(k)
+    hi = min(lo + 1, len(ordered) - 1)
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (k - lo)
+
+
+def retake_plans(segments: list, voice: dict | None) -> list:
+    """다시 읽기 조각으로 나눠 들을 문장과 조각들 [(문장 시작 시각, [(조각 시작, 끝), …]), …]"""
+    data = _voice_values(voice)
+    if data is None:
+        return []
+    first, step, db = data
+
+    def index(t: float) -> int:
+        return min(len(db), max(0, int(round((t - first) / step))))
+
+    def values(a: float, b: float) -> list:
+        return db[index(a):index(b) + 1]
+
+    def timed(seg) -> list:
+        return sorted((w for w in seg.get("words") or [] if _number(w.get("start")) is not None
+                       and _number(w.get("end")) is not None), key=lambda w: w["start"])
+
+    # 다른 문장의 낱말까지는 넘지 않는다 (받아 적은 문장만 — 다시 듣기 후보는 같은 소리를 다시 들은 것일 수 있음)
+    every = sorted((w["start"], w["end"], k) for k, seg in enumerate(segments) if not seg.get("relisten")
+                   for w in timed(seg))
+    plans = []
+    for k, seg in enumerate(segments):
+        words = timed(seg)
+        if seg.get("relisten") or not words or is_suspect(seg):
+            continue
+        s0, s1 = words[0]["start"], words[-1]["end"]
+        span, around = values(s0, s1), values(s0 - 1.0, s1 + 1.0)
+        if not span:
+            continue
+        peak, background = _percentile(span, 90), _percentile(around, 20)
+        if peak - background < RETAKE_QUIET_RISE:
+            continue
+        threshold = max(background + 10.0, peak - 30.0)
+        floor = max([e + 0.05 for a, e, j in every if j != k and e <= s0] + [s0 - RETAKE_EDGE - RETAKE_EXTEND, 0.0])
+        ceiling = min([a - 0.05 for a, e, j in every if j != k and a >= s1]
+                      + [s1 + RETAKE_EDGE + RETAKE_EXTEND, first + step * len(db)])
+        pause = int(round(RETAKE_PAUSE / step))
+
+        def quiet_from(t: float, direction: int) -> float:
+            """t 에서 direction(+1 뒤, -1 앞) 쪽으로 처음 나오는 조용한 곳(RETAKE_PAUSE 이상)의 가장자리"""
+            i, run_length = index(t), 0
+            limit_lo, limit_hi = index(floor), index(ceiling)
+            while limit_lo <= i < min(limit_hi, len(db)):
+                run_length = run_length + 1 if db[i] < threshold else 0
+                if run_length >= pause:
+                    return first + (i - direction * (run_length - 1)) * step
+                i += direction
+            return floor if direction < 0 else ceiling
+
+        lo = max(floor, min(s0 - RETAKE_EDGE, quiet_from(s0, -1)))
+        hi = min(ceiling, max(s1 + RETAKE_EDGE, quiet_from(s1, +1)))
+        # 조용한 곳 [(시작, 끝), …]
+        quiet, run = [], None
+        for i in range(index(lo), index(hi) + 1):
+            t = first + i * step
+            if i < len(db) and db[i] < threshold:
+                run = (run[0], t + step) if run else (t, t + step)
+            elif run:
+                quiet.append(run)
+                run = None
+        if run:
+            quiet.append(run)
+
+        def voiced(a: float, b: float) -> float:
+            return sum(step for v in values(a, b) if v >= threshold)
+
+        stretched = []
+        for w in words:
+            long_word = (w["end"] - w["start"]
+                         >= RETAKE_SYLLABLE_TIME * spoken_units(w.get("word", w.get("text", ""))) + RETAKE_WORD_EXTRA)
+            inside = [(a, b) for a, b in quiet if a > w["start"] + 0.03 and b < w["end"] - 0.03
+                      and (b - a >= RETAKE_LONG_PAUSE - 1e-9 or (long_word and b - a >= RETAKE_WORD_PAUSE - 1e-9))]
+            if any(voiced(w["start"], a) >= RETAKE_WORD_VOICE and voiced(b, w["end"]) >= RETAKE_WORD_VOICE
+                   for a, b in inside):
+                stretched.append(w)
+        gapped = any(b["start"] - a["end"] >= RETAKE_GAP and voiced(a["end"], b["start"]) >= RETAKE_GAP_VOICE
+                     for a, b in zip(words, words[1:]))
+        if not stretched and not gapped:
+            continue
+        cuts = [(a, b) for a, b in quiet if a > lo and b < hi and (
+            b - a >= RETAKE_PAUSE - 1e-9
+            or (b - a >= RETAKE_WORD_PAUSE - 1e-9 and any(w["start"] < a and b < w["end"] for w in stretched)))]
+        pieces, cursor = [], lo
+        for a, b in cuts:
+            pieces.append((cursor, a))
+            cursor = b
+        pieces.append((cursor, hi))
+        pieces = [(a, b) for a, b in pieces if voiced(a, b) > 0]
+        merged: list = []
+        for a, b in pieces:
+            if merged and voiced(a, b) < RETAKE_MIN_VOICE:
+                merged[-1] = (merged[-1][0], b)  # 짧은 소리는 앞 조각에 붙인다
+            else:
+                merged.append((a, b))
+        if merged and len(merged) > 1 and voiced(*merged[0]) < RETAKE_MIN_VOICE:
+            merged[1] = (merged[0][0], merged[1][1])
+            merged.pop(0)
+        if len(merged) < 2:
+            continue
+        clips = []
+        for n, (a, b) in enumerate(merged):
+            left = lo if n == 0 else max(merged[n - 1][1], a - RETAKE_PAD)
+            right = hi if n == len(merged) - 1 else min(merged[n + 1][0], b + RETAKE_PAD)
+            clips.append((round(left, 3), round(right, 3)))
+        plans.append((round(float(seg["start"] if _number(seg.get("start")) is not None else s0), 3), clips))
+    return plans
+
+
+def relisten_retakes(whisperx, request: dict, devices: Devices, settings: dict, audio, language: str,
+                     segments: list, voice: dict | None, align_cache: dict | None) -> list:
+    """다시 읽기 조각을 따로 받아 적어 후보로 돌려준다 (relisten: true, retake_of: 원래 문장 시작 시각)"""
+    plans = retake_plans(segments, voice)
+    if not plans:
+        return []
+    clips = [clip for _start, plan in plans for clip in plan]
+    owner = [start for start, plan in plans for _clip in plan]
+    plain = {**settings, "initial_prompt": None}
+    _chunks, found, _language, _curve = recognize(whisperx, request, devices, plain, audio, language,
+                                                  "transcribe", regions=clips, check_language=False)
+    by_clip: dict[int, list] = {}
+    for seg in found:
+        if not str(seg.get("text", "")).strip() or seg.get("start") is None:
+            continue
+        mid = (seg["start"] + seg["end"]) / 2
+        k = min(range(len(clips)), key=lambda j: 0 if clips[j][0] <= mid <= clips[j][1]
+                else min(abs(mid - clips[j][0]), abs(mid - clips[j][1])))
+        by_clip.setdefault(k, []).append(seg)
+    candidates = []
+    for k, segs in sorted(by_clip.items()):
+        segs.sort(key=lambda seg: seg["start"])
+        metas = [{"relisten": True, "retake_of": owner[k],
+                  **{key: seg[key] for key in CONFIDENCE_KEYS if seg.get(key) is not None}} for seg in segs]
+        if align_cache is None:
+            candidates.extend({**seg, **meta} for seg, meta in zip(segs, metas))
+            continue
+        candidates.extend(_align_clip(whisperx, segs, metas, clips[k], audio, language, devices, align_cache))
+    return candidates
+
+
+def _align_clip(whisperx, segs: list, metas: list, clip: tuple, audio, language: str, devices: Devices,
+                align_cache: dict) -> list:
+    """조각 하나에서 나온 문장들을 조각 전체에서 함께 (차례대로) 정렬한 뒤 문장마다 나눈다. 문장마다 조각 전체에서
+    따로 맞추면 두 번째 문장이 조각 처음에 붙는다 (사용자 대본용 영상 5:19 "이씨"가 5:14 로)"""
+    lo, hi = clip
+    text = " ".join(str(seg["text"]).strip() for seg in segs)
+    aligned, ok, _error = align_segments(whisperx, [{"start": lo, "end": hi, "text": text}], audio, language,
+                                         devices, align_cache, quiet=True)
+    if not ok:
+        return [{**seg, **meta} for seg, meta in zip(segs, metas)]
+    words = [w for part in aligned for w in part.get("words", [])]
+    counts = [len(str(seg["text"]).split()) for seg in segs]
+    if len(segs) == 1 or sum(counts) != len(words):
+        # 한 문장이거나 낱말 수가 맞지 않으면 함께 맞춘 그대로 — 확신 값은 가장 나쁜 것
+        worst = dict(metas[0])
+        for meta in metas[1:]:
+            for key, value in meta.items():
+                if key in CONFIDENCE_KEYS and key in worst:
+                    worst[key] = max(worst[key], value) if key in ("no_speech_prob", "compression_ratio") \
+                        else min(worst[key], value)
+        return [{**part, **worst} for part in aligned]
+    result, n = [], 0
+    for seg, meta, count in zip(segs, metas, counts):
+        own = words[n:n + count]
+        n += count
+        timed = [w for w in own if w.get("start") is not None]
+        start = timed[0]["start"] if timed else seg["start"]
+        end = timed[-1]["end"] if timed else seg["end"]
+        result.append({"start": start, "end": end, "text": seg["text"], "words": own, **meta})
+    return result
+
+
 # ── 화자 구분 (5단계 — SPEC.md 4.1 화자분리) ─────────────────────
 
 DIARIZATION_MODEL = "pyannote/speaker-diarization-community-1"  # WhisperX 3.8 기본 화자 구분 모델 (약관 동의 필요)
@@ -816,7 +1070,73 @@ def diarize(model_path: str, audio, devices: Devices) -> list:
             release_gpu_memory()
 
 
+def align_devices(request: dict) -> Devices:
+    """대본 글 맞추기(정렬만)에 쓸 장치 — 받아 적기와 같은 규칙 (Mac 그래픽카드는 정렬을 CPU 로)"""
+    asr = request.get("device") or "cpu"
+    if asr == "auto":
+        import torch
+
+        asr = "cuda" if torch.cuda.is_available() else "cpu"
+    devices = Devices(asr="cpu", index=int(request.get("device_index") or 0),
+                      align=request.get("align_device") or ("cpu" if asr == "mps" else asr))
+    if devices.align == "cuda":
+        add_cuda_library_dirs()
+    problem = device_problem(devices.align)
+    if problem:
+        devices.fall_back("align", problem)
+    return devices
+
+
+def run_align(request: dict) -> None:
+    """대본 글 맞추기 (6단계): 조각마다 그 범위 안에서 대본 글의 단어 시간을 정렬 모델로 맞춘다."""
+    prepare_environment(Path(request["models_dir"]))
+
+    import whisperx  # 위 설정을 한 다음에 불러와야 한다
+
+    devices = align_devices(request)
+    language = request.get("language")
+    pieces = request.get("pieces") or []
+    audio = read_wav(Path(request["audio"]))
+    duration = len(audio) / SAMPLE_RATE
+    emit("stage", stage="script_align")
+    results = []
+    cache: dict = {}
+    usable = bool(language) and has_align_model(language)
+    for k, piece in enumerate(pieces):
+        words, ok = [], False
+        start, end = _number(piece.get("start")), _number(piece.get("end"))
+        text = str(piece.get("text") or "").strip()
+        if usable and text and start is not None and end is not None and end > start:
+            segment = {"start": max(0.0, start), "end": min(duration, end), "text": text}
+            aligned, ok, error = align_segments(whisperx, [segment], audio, language, devices, cache, quiet=True)
+            if str(error or "").startswith("load_failed"):
+                usable = False  # 정렬 모델을 받지 못함 — 남은 조각은 앱이 받아 적은 말의 시간을 옮겨 쓴다
+                ok = False
+            if ok:
+                words = [{"word": str(w.get("word", "")), "start": _number(w.get("start")), "end": _number(w.get("end")),
+                          "score": _number(w.get("score"))}
+                         for seg in aligned for w in seg.get("words", []) or [] if str(w.get("word", "")).strip()]
+        results.append({"ok": bool(ok and words), "words": words})
+        emit("progress", stage="script_align", percent=round((k + 1) / max(1, len(pieces)) * 100, 1))
+    cache.clear()
+    release_gpu_memory()
+
+    from importlib.metadata import version
+
+    output = {"task": "align", "language": language, "aligned": usable, "pieces": results,
+              "devices": {"align": devices.align}, "fallbacks": devices.fallbacks,
+              "versions": {name: version(name) for name in ("whisperx", "torch")}}
+    out_path = Path(request["output"])
+    tmp_path = out_path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(output, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(out_path)
+    emit("done")
+
+
 def run(request: dict) -> None:
+    if request.get("task") == "align":
+        run_align(request)
+        return
     # 화자 구분 토큰은 요청 파일이 아니라 환경 변수로 받는다. 꺼내고 지워서 다른 곳(로그·다른 다운로드)에 쓰이지 않게.
     token = os.environ.pop("HF_TOKEN", "").strip() or None
     models_dir = Path(request["models_dir"])
@@ -847,12 +1167,21 @@ def run(request: dict) -> None:
     elif segments:
         segments, aligned, align_error = align_segments(whisperx, segments, audio, detected, devices, align_cache)
 
+    try:
+        voice = voice_levels(audio)
+    except Exception as error:  # 목소리 크기가 없어도 자막은 만든다 (자막 시간은 단어 시간 그대로)
+        traceback.print_exc(file=sys.stderr)
+        voice = None
+        emit("warning", code="voice_unavailable", message=f"{type(error).__name__}: {str(error)[:200]}")
+
     relistened = 0
     if task == "transcribe" and detected and request.get("relisten", True):
         candidates = relisten(whisperx, request, devices, settings, audio, detected, segments, speech,
                               align_cache if aligned else None, curve)
-        relistened = len(candidates)
-        segments = segments + candidates
+        retakes = relisten_retakes(whisperx, request, devices, settings, audio, detected, segments, voice,
+                                   align_cache if aligned else None)
+        relistened = len(candidates) + len(retakes)
+        segments = segments + candidates + retakes
     align_cache.clear()
     release_gpu_memory()
     add_speech_probs(segments, curve)
@@ -884,6 +1213,7 @@ def run(request: dict) -> None:
         "versions": {name: version(name) for name in ("whisperx", "torch", "faster-whisper", "ctranslate2")},
         "segments": clean_segments(segments),
         "speech": speech,
+        "voice": voice,
         "settings": {"beam_size": BEAM_SIZE, **settings["vad_options"],
                      "initial_prompt": bool(settings["initial_prompt"]),
                      "relisten": task == "transcribe" and bool(request.get("relisten", True))},

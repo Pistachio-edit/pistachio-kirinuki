@@ -15,6 +15,9 @@ import pytest
 
 from clipcaption.engine import accel, audio, envs
 from clipcaption.engine import transcribe as tr
+from clipcaption.engine.cues import build_cues
+from clipcaption.engine.options import CueOptions
+from clipcaption.engine.transcript import Script, Transcript
 from conftest import load_worker, make_tone_wav
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +40,22 @@ FAKE_WORKER = textwrap.dedent(
     if request.get("language") == "fail":
         emit(event="error", message="가짜 오류")
         sys.exit(1)
+    if request.get("task") == "align":  # 대본 글 맞추기 (6단계): 조각 범위를 낱말 수로 나눔
+        emit(event="stage", stage="script_align")
+        if any("실패" in p["text"] for p in request["pieces"]):
+            emit(event="error", message="정렬 오류")
+            sys.exit(1)
+        pieces = []
+        for p in request["pieces"]:
+            words = p["text"].split()
+            step = (p["end"] - p["start"]) / len(words)
+            pieces.append({"ok": True, "words": [{"word": w, "start": round(p["start"] + k * step, 3),
+                                                  "end": round(p["start"] + (k + 1) * step, 3), "score": 0.9}
+                                                 for k, w in enumerate(words)]})
+        json.dump({"task": "align", "language": request["language"], "aligned": True, "pieces": pieces},
+                  open(request["output"], "w", encoding="utf-8"), ensure_ascii=False)
+        emit(event="done")
+        sys.exit(0)
     result = {
         "engine": "whisperx", "model": request["model"], "language": request.get("language") or "ko",
         "aligned": True, "device": request.get("device"),
@@ -853,6 +872,8 @@ def fake_run_setup(monkeypatch, tmp_path, diarize_result=None):
     monkeypatch.setattr(worker, "read_wav", lambda path: [0.0] * 16000 * 10)
     monkeypatch.setattr(worker, "download_asr_model", lambda model: None)
     monkeypatch.setattr(worker, "release_gpu_memory", lambda: None)
+    # 목소리 크기 계산은 numpy 가 필요해 (앱 환경에는 없음) 가짜 값으로: 0.01초마다 -40dB
+    monkeypatch.setattr(worker, "voice_levels", lambda audio: {"start": 0.0125, "step": 0.01, "levels": "PDw8"})
     segments = [{"start": 1.0, "end": 2.0, "text": "가자", "words": [{"word": "가자", "start": 1.0, "end": 1.5, "score": 0.9}]}]
     monkeypatch.setattr(worker, "recognize", lambda *a, **k: ([{"start": 0.0, "end": 9.0, "segments": [(0.5, 2.0), (4.0, 5.0)]}],
                                                               [dict(s) for s in segments], "ko", None))
@@ -921,6 +942,35 @@ def test_worker_run_diarize_failure_still_makes_subtitles(monkeypatch, tmp_path,
     assert "speaker_turns" not in result and result["segments"]
     warning = [e for e in worker_events(capsys) if e["event"] == "warning"][0]
     assert warning["code"] == "diarize_unavailable" and warning["reason"] == "failed"
+
+
+def test_worker_run_returns_voice_levels(monkeypatch, tmp_path):
+    """목소리 크기(자막 시작·끝을 목소리에 맞출 때 씀)를 함께 돌려주고, 앱이 인식 결과에 넣는다"""
+    worker, _calls = fake_run_setup(monkeypatch, tmp_path)
+    out = tmp_path / "out.json"
+    worker.run({"audio": "a.wav", "output": str(out), "model": "large-v3", "models_dir": str(tmp_path),
+                "language": "ko", "device": "cpu", "relisten": False})
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["voice"] == {"start": 0.0125, "step": 0.01, "levels": "PDw8"}
+    transcript = Transcript.from_worker_output(result)
+    assert transcript.voice.levels == "PDw8" and transcript.shifted(5.0).voice.start == 5.0125
+
+
+def test_worker_run_without_voice_levels_still_makes_subtitles(monkeypatch, tmp_path, capsys):
+    worker, _calls = fake_run_setup(monkeypatch, tmp_path)
+
+    def broken(audio):
+        raise MemoryError("메모리 부족")
+
+    monkeypatch.setattr(worker, "voice_levels", broken)
+    out = tmp_path / "out.json"
+    worker.run({"audio": "a.wav", "output": str(out), "model": "large-v3", "models_dir": str(tmp_path),
+                "language": "ko", "device": "cpu", "relisten": False})
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["voice"] is None and result["segments"]
+    assert Transcript.from_worker_output(result).voice is None
+    warning = [e for e in worker_events(capsys) if e["event"] == "warning"][0]
+    assert warning["code"] == "voice_unavailable"
 
 
 def test_worker_diarize_device(monkeypatch):
@@ -1029,3 +1079,240 @@ def test_worker_asks_language_of_long_relistened_speech():
     assert asked == [int((39.4 + worker.RELISTEN_PAD) * worker.SAMPLE_RATE) - int((34.8 - worker.RELISTEN_PAD) * worker.SAMPLE_RATE)]
     worker.add_language_probs(FakeModel(), audio, segments[1:], None)  # 언어를 모르면 묻지 않음
     assert len(asked) == 1
+
+
+# ── 대본 참고 (6단계): 받아 적은 뒤 대본 글을 그 자리 소리에 맞추는 두 번째 작업 ──
+
+
+@needs_ffmpeg
+def test_transcribe_with_script_aligns_script_text(fake_engine, tmp_path):
+    """가짜 작업 프로세스는 "안녕 하세요"만 받아 적는다 → 대본의 "여러분."까지 소리에 맞춰 둔다"""
+    media = make_tone_wav(tmp_path / "소리.wav", 3.0)
+    events = []
+    request = tr.TranscribeRequest(media=media, language="ko", script=Script("대본.txt", ["안녕 하세요 여러분."]))
+    transcript = tr.transcribe(request, on_event=events.append)
+    assert transcript.script.name == "대본.txt" and transcript.script.sentences == ["안녕 하세요 여러분."]
+    [piece] = transcript.script.pieces
+    assert piece.sentence == 0 and piece.text == "안녕 하세요 여러분."
+    assert [w.text for w in piece.words] == ["안녕", "하세요", "여러분."]
+    stages = [e.get("stage") for e in events if e["event"] == "stage"]
+    assert stages[-1] == "script_align"
+    assert build_cues(transcript, CueOptions(script_mode="use"))[0].text == "안녕 하세요 여러분."
+    assert build_cues(transcript)[0].text == "안녕 하세요"  # 대본 참고 교정: 받아 적지 못한 말은 넣지 않음
+
+
+@needs_ffmpeg
+def test_script_alignment_times_follow_range(fake_engine, tmp_path):
+    media = make_tone_wav(tmp_path / "긴 소리.wav", 6.0)
+    request = tr.TranscribeRequest(media=media, start=2.0, end=5.0, script=Script("대본.txt", ["안녕 하세요 여러분."]))
+    transcript = tr.transcribe(request)
+    piece = transcript.script.pieces[0]
+    assert piece.start >= 2.0 and piece.words[0].start >= 2.0  # 원본 파일 기준
+
+
+@needs_ffmpeg
+def test_script_alignment_failure_keeps_transcript(fake_engine, tmp_path):
+    """대본 글 맞추기가 실패해도 받아 적은 결과와 대본은 살린다 (자막을 만들 때 받아 적은 말의 시간을 옮겨 씀)"""
+    media = make_tone_wav(tmp_path / "소리.wav", 3.0)
+    events = []
+    request = tr.TranscribeRequest(media=media, language="ko", script=Script("대본.txt", ["안녕 하세요 실패."]))
+    transcript = tr.transcribe(request, on_event=events.append)
+    assert transcript.segments[0].text == "안녕 하세요"
+    assert transcript.script.sentences == ["안녕 하세요 실패."] and transcript.script.pieces == []
+    notes = [e["message"] for e in events if e["event"] == "note"]
+    assert any("받아 적은 말의 시간을 옮겨 씁니다" in n for n in notes)
+
+
+@needs_ffmpeg
+def test_script_that_matches_transcript_needs_no_alignment(fake_engine, tmp_path):
+    media = make_tone_wav(tmp_path / "소리.wav", 3.0)
+    events = []
+    request = tr.TranscribeRequest(media=media, language="ko", script=Script("대본.txt", ["안녕 하세요"]))
+    transcript = tr.transcribe(request, on_event=events.append)
+    assert transcript.script.pieces == []
+    assert "script_align" not in [e.get("stage") for e in events]  # 같은 글이면 AI 를 한 번 더 돌리지 않는다
+
+
+@needs_ffmpeg
+def test_translation_ignores_script(fake_engine, tmp_path):
+    media = make_tone_wav(tmp_path / "소리.wav", 3.0)
+    request = tr.TranscribeRequest(media=media, language="ko", translate=True, script=Script("대본.txt", ["안녕"]))
+    assert tr.transcribe(request).script is None
+
+
+def test_worker_run_align(monkeypatch, tmp_path, capsys):
+    worker, _calls = fake_run_setup(monkeypatch, tmp_path)
+    seen = []
+
+    def align(whisperx, segs, audio, language, devices, cache=None, quiet=False):
+        seen.append((segs, quiet))
+        words = [{"word": w, "start": segs[0]["start"] + k * 0.3, "end": segs[0]["start"] + k * 0.3 + 0.2, "score": 0.9}
+                 for k, w in enumerate(segs[0]["text"].split())]
+        return [{"words": words + [{"word": " ", "start": None, "end": None}]}], True, None
+
+    monkeypatch.setattr(worker, "align_segments", align)
+    out = tmp_path / "out.json"
+    worker.run({"task": "align", "audio": "a.wav", "output": str(out), "models_dir": str(tmp_path), "language": "ko",
+                "device": "cpu", "pieces": [{"start": 1.0, "end": 3.0, "text": "게인아 조금만"},
+                                            {"start": 8.0, "end": 12.0, "text": "끝까지"},  # 소리 끝(10초)에서 자름
+                                            {"start": 5.0, "end": 5.0, "text": "빈 범위"}]})
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["task"] == "align" and result["aligned"] is True
+    assert [p["ok"] for p in result["pieces"]] == [True, True, False]
+    assert [w["word"] for w in result["pieces"][0]["words"]] == ["게인아", "조금만"]
+    assert seen[1][0][0]["end"] == 10.0 and all(quiet for _s, quiet in seen)
+    events = worker_events(capsys)
+    assert {"event": "stage", "stage": "script_align"} in events and events[-1] == {"event": "done"}
+
+
+def test_worker_run_align_without_model(monkeypatch, tmp_path):
+    """정렬 모델을 받지 못하면 남은 조각은 맞추지 않는다 (앱이 받아 적은 말의 시간을 옮겨 씀)"""
+    worker, _calls = fake_run_setup(monkeypatch, tmp_path)
+    tries = []
+
+    def align(whisperx, segs, *a, **k):
+        tries.append(segs)
+        return segs, False, "load_failed:OSError"
+
+    monkeypatch.setattr(worker, "align_segments", align)
+    out = tmp_path / "out.json"
+    worker.run({"task": "align", "audio": "a.wav", "output": str(out), "models_dir": str(tmp_path), "language": "ko",
+                "device": "cpu", "pieces": [{"start": 1.0, "end": 2.0, "text": "가"}, {"start": 3.0, "end": 4.0, "text": "나"}]})
+    result = json.loads(out.read_text(encoding="utf-8"))
+    assert len(tries) == 1 and result["aligned"] is False
+    assert [p["ok"] for p in result["pieces"]] == [False, False]
+
+
+def test_worker_align_devices(monkeypatch):
+    worker = load_worker("whisperx")
+    monkeypatch.setattr(worker, "device_problem", lambda device, asr=False: None)
+    assert worker.align_devices({"device": "mps"}).align == "cpu"  # Mac 그래픽카드: 정렬은 CPU (4단계 결정)
+    monkeypatch.setattr(worker, "add_cuda_library_dirs", lambda: None)
+    assert worker.align_devices({"device": "cuda"}).align == "cuda"
+    monkeypatch.setattr(worker, "device_problem", lambda device, asr=False: "없음" if device == "cuda" else None)
+    devices = worker.align_devices({"device": "cuda"})
+    assert devices.align == "cpu" and devices.fallbacks
+
+
+# ── 다시 읽기 조각 (6단계 사용자 확인 — 편집 전 내레이션 녹음) ──
+
+
+def voice_dict(parts, total=60.0, background=-75):
+    """[(시작, 끝, dB), …] 그 밖은 background → 작업 프로세스의 목소리 크기 모양"""
+    import base64
+
+    values = [next((d for a, b, d in parts if a <= k / 100 < b), background) + 100 for k in range(int(total * 100))]
+    return {"start": 0.0, "step": 0.01, "levels": base64.b64encode(bytes(values)).decode("ascii")}
+
+
+def wseg(spec, relisten=False):
+    words = [{"word": t, "start": a, "end": b, "score": 0.9} for t, a, b in spec]
+    return {"start": words[0]["start"], "end": words[-1]["end"], "text": " ".join(t for t, _a, _b in spec),
+            "words": words, **({"relisten": True} if relisten else {})}
+
+
+def test_retake_plan_for_a_word_stretched_over_two_readings():
+    """"흥미진진한 [멈춤] 흥 [멈춤] 흥미진진한 중국과…"을 Whisper 가 "흥미진진한"(2.25초) 하나로 적음 → 끊긴 곳에서 나눔.
+    목소리가 짧은 조각("흥" 0.2초 — 혼자 들으면 "음")은 앞 조각에 붙인다"""
+    worker = load_worker("whisperx")
+    segments = [wseg([("흥미진진한", 49.38, 51.63), ("중국과", 51.74, 52.1)])]
+    voice = voice_dict([(49.35, 50.1, -15), (50.55, 50.75, -20), (50.95, 52.1, -15)])
+    [(start, clips)] = worker.retake_plans(segments, voice)
+    assert start == 49.38 and len(clips) == 2
+    assert clips[0][0] < 49.35 and 50.75 <= clips[0][1] <= 50.95  # "흥미진진한 흥"
+    assert 50.75 <= clips[1][0] <= 50.95 and clips[1][1] >= 52.1  # "흥미진진한 중국과"
+
+
+def test_retake_plan_for_words_far_apart_in_a_sentence():
+    """"오늘 제가 [멈춤] 오늘 제가 들려드릴…" → Whisper: "오늘(1.7초) 제가(4.4초) 들려드릴…" — 단어 사이 2.5초에 목소리"""
+    worker = load_worker("whisperx")
+    segments = [wseg([("오늘", 1.69, 1.93), ("제가", 4.40, 4.58), ("들려드릴", 4.68, 5.11)])]
+    voice = voice_dict([(1.66, 2.25, -15), (4.05, 5.15, -15)])
+    [(_start, clips)] = worker.retake_plans(segments, voice)
+    assert len(clips) == 2 and clips[0][1] < 4.05 and clips[1][0] > 2.25
+
+
+def test_no_retake_plan_for_ordinary_words():
+    """받침 앞에서 입을 닫는 짧은 조용한 곳(0.12초)이 있는 보통 길이 낱말, 이어서 말한 문장은 나누지 않는다"""
+    worker = load_worker("whisperx")
+    segments = [wseg([("잠겨있고", 71.59, 72.15), ("전갈은", 72.3, 72.7)])]
+    voice = voice_dict([(71.59, 71.85, -15), (71.97, 72.7, -15)])
+    assert worker.retake_plans(segments, voice) == []
+
+
+def test_no_retake_plan_over_loud_background():
+    """게임 방송처럼 배경 소리가 크면 끊긴 곳을 알 수 없어 나누지 않는다"""
+    worker = load_worker("whisperx")
+    segments = [wseg([("흥미진진한", 49.38, 51.63)])]
+    voice = voice_dict([(49.35, 50.1, -15), (50.95, 51.7, -15)], background=-30)
+    assert worker.retake_plans(segments, voice) == []
+    assert worker.retake_plans(segments, None) == []
+
+
+def test_relisten_retakes_marks_pieces(monkeypatch):
+    """조각마다 따로 받아 적고(언어 확인 없이) 조각 안에서 정렬, 원래 문장 시작 시각을 붙인다"""
+    worker = load_worker("whisperx")
+    seen = {}
+
+    def recognize(whisperx, request, devices, settings, audio, language, task, regions=None, check_language=True):
+        seen["regions"], seen["check_language"] = regions, check_language
+        return regions, [{"start": a, "end": b, "text": "흥미진진한"} for a, b in regions], "ko", None
+
+    def align(whisperx, segs, audio, language, devices, cache, quiet=False):
+        seen.setdefault("windows", []).append((segs[0]["start"], segs[0]["end"]))
+        return [{**segs[0], "words": [{"word": "흥미진진한", "start": segs[0]["start"], "end": segs[0]["end"]}]}], True, None
+
+    monkeypatch.setattr(worker, "recognize", recognize)
+    monkeypatch.setattr(worker, "align_segments", align)
+    segments = [wseg([("흥미진진한", 49.38, 51.63), ("중국과", 51.74, 52.1)])]
+    voice = voice_dict([(49.35, 50.1, -15), (50.95, 52.1, -15)])
+    found = worker.relisten_retakes(None, {}, None, {"initial_prompt": "힌트"}, [0.0], "ko", segments, voice, {})
+    assert seen["check_language"] is False and len(seen["regions"]) == 2 and seen["windows"] == seen["regions"]
+    assert [c["retake_of"] for c in found] == [49.38, 49.38] and all(c["relisten"] for c in found)
+    cleaned = worker.clean_segments(found)
+    assert cleaned[0]["retake_of"] == 49.38
+    assert Transcript.from_worker_output({"segments": cleaned}).segments[0].retake_of == 49.38
+
+
+def test_retake_plan_reaches_the_end_of_the_voice():
+    """받아 적은 문장 끝 뒤에도 목소리가 이어지면 조용해지는 곳까지 함께 다시 듣는다 — 목소리 한가운데서 자르면
+    이어 읽은 말이 둘로 갈려 잘못 들린다 ("독의 양과 농도도…"를 "독의 양" / "양과 농도도…"로). 다음 문장은 넘지 않는다"""
+    worker = load_worker("whisperx")
+    voice = voice_dict([(49.35, 50.1, -15), (50.95, 54.0, -15)])
+    alone = [wseg([("흥미진진한", 49.38, 51.63), ("중국과", 51.74, 52.1)])]
+    [(_start, clips)] = worker.retake_plans(alone, voice)
+    assert clips[-1][1] >= 54.0
+    with_next = alone + [wseg([("독", 53.2, 53.5)])]
+    [(_start, clips)] = worker.retake_plans(with_next, voice)
+    assert clips[-1][1] < 53.2
+    with_candidate = alone + [wseg([("독", 53.2, 53.5)], relisten=True)]  # 다시 듣기 후보는 같은 소리일 수 있어 넘는다
+    [(_start, clips)] = worker.retake_plans(with_candidate, voice)
+    assert clips[-1][1] >= 54.0
+
+
+def test_sentences_from_one_retake_piece_are_aligned_together(monkeypatch):
+    """조각 하나에서 문장 둘이 나오면 조각 전체에서 함께 차례대로 맞추고 문장마다 나눈다 — 따로 맞추면 두 번째 문장이
+    조각 처음에 붙었다 (사용자 대본용 영상 5:19 "이씨"가 5:14 로). 확신 값은 문장마다 자기 것"""
+    worker = load_worker("whisperx")
+    calls = []
+
+    def recognize(whisperx, request, devices, settings, audio, language, task, regions=None, check_language=True):
+        a, b = regions[0]
+        return regions, [{"start": a, "end": b - 1, "text": "독침을 맞아도...", "avg_logprob": -0.2},
+                         {"start": a, "end": a + 0.4, "text": "아, 이씨!", "avg_logprob": -0.6}], "ko", None
+
+    def align(whisperx, segs, audio, language, devices, cache, quiet=False):
+        calls.append(segs)
+        times = [(314.7, 315.0), (315.1, 315.5), (319.0, 319.2), (319.25, 319.4)]
+        words = [{"word": t, "start": a, "end": b, "score": 0.9} for t, (a, b) in zip(segs[0]["text"].split(), times)]
+        return [{**segs[0], "words": words}], True, None
+
+    monkeypatch.setattr(worker, "recognize", recognize)
+    monkeypatch.setattr(worker, "align_segments", align)
+    segments = [wseg([("독침을", 317.56, 318.0), ("맞아도", 318.1, 318.5)])]
+    voice = voice_dict([(314.6, 317.2, -15), (317.56, 318.5, -15), (319.0, 319.4, -15)], total=330)
+    monkeypatch.setattr(worker, "retake_plans", lambda segs, v: [(317.56, [(314.5, 319.7)])])
+    found = worker.relisten_retakes(None, {}, None, {}, [0.0], "ko", segments, voice, {})
+    assert len(calls) == 1 and calls[0][0]["text"] == "독침을 맞아도... 아, 이씨!"
+    assert [(c["text"], c["start"], c["avg_logprob"]) for c in found] == [("독침을 맞아도...", 314.7, -0.2),
+                                                                           ("아, 이씨!", 319.0, -0.6)]

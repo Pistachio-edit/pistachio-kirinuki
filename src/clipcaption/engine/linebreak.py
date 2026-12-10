@@ -4,8 +4,8 @@
 낮을수록 끊기 좋은 자리.
   - 좋은 자리: 문장 끝(. ? !) 뒤, 쉼표·말줄임표 뒤, 말이 잠깐 쉰 곳, 한국어 연결 어미(-고, -서, -는데 …) 뒤,
     '그리고/그래서' 같은 접속어 앞, 영어 접속사(and, but …) 앞
-  - 나쁜 자리: 숫자와 단위 사이(3 | 개), 꾸미는 말 바로 뒤(이 | 게임, 안 | 돼),
-    붙어 다니는 말(할 | 수, 수 | 있어, 해 | 봐), 영어 관사·전치사 뒤(the | game),
+  - 나쁜 자리: 숫자와 단위 사이(3 | 개), 꾸미는 말 바로 뒤(이 | 게임, 안 | 돼, 같은 | 독물을, 않는 | 몸이),
+    붙어 다니는 말(할 | 수, 수 | 있어, 해 | 봐, 술 | 속에, 두꺼비 | 같은, 둥글게 | 말고), 영어 관사·전치사 뒤(the | game),
     일본어·중국어에서 줄 첫머리에 오면 안 되는 글자(、。」ー っ 등) 앞, 여는 괄호 뒤
   - 일본어는 같은 종류 글자(한자-한자, 가나-가나) 사이를 피하고 히라가나 → 한자로 바뀌는 곳을 좋아한다
     (형태소 분석 없이 하는 간단한 방법이라 완벽하지 않다)
@@ -31,6 +31,7 @@ GOOD = -20.0
 SLIGHTLY_GOOD = -10.0
 SLIGHTLY_BAD = 40.0
 BAD = 80.0
+LIST_ITEM_CHARS = 4  # 늘어놓은 말 하나로 볼 길이 (부호 빼고)
 
 _PUNCT_STRIP = ".,?!…~。、，．？！;:；：-–—" + CLOSERS + "\"'“‘(（「『"
 
@@ -79,6 +80,24 @@ _KO_NOT_LIGHT_VERB = frozenset({
     "되게", "하나", "하나도", "하나만", "하나씩", "한번", "한테", "한테서", "한국", "한국어", "하늘", "하지만", "한편",
     "하필", "하루", "한참", "한계", "해외", "한잔", "해가",
 })
+# 뒤의 말을 꾸미는 꼴(관형형)로 흔히 끝나는 말 — 뒤에서 끊으면 어색하다 (같은 | 독물을, 통하지 않는 | 몸이).
+# 형태소 분석 없이 낱말 끝만 보므로 '-은/-는' 하나로는 고르지 않는다 (사람들은 | 처럼 주제를 나타내는 말과 같은 꼴)
+_KO_ADNOMINAL_ENDINGS = (
+    "같은", "다른", "있는", "없는", "있던", "없던", "않는", "않은", "않던", "하는", "되는", "되던", "했던", "됐던",
+    "지닌", "가진", "품은", "많은", "적은", "좋은", "나쁜", "작은", "높은", "낮은", "깊은", "넓은", "새로운", "무서운",
+    "어려운", "쉬운", "뜨거운", "차가운", "위험한", "강한", "약한", "이상한", "특별한", "유명한", "기괴한",
+)
+# 앞 명사에 붙어 자리를 나타내는 말 — 앞에서 끊으면 어색하다 (술 | 속에, 무협지 | 속, 병 | 안에)
+_KO_POSITION_BASES = ("속", "안", "밖", "위", "아래", "앞", "뒤", "옆", "사이")
+_KO_POSITION_ENDINGS = ("에", "의", "에서", "에는", "으로", "로", "까지", "처럼")
+KO_POSITIONS = frozenset({base + ending for base in _KO_POSITION_BASES for ending in _KO_POSITION_ENDINGS} | {"속"}) - {
+    "앞으로", "뒤로", "위로", "안으로",  # 홀로 쓰는 말 (앞으로 잘 부탁해)
+}
+# '-게' 로 뒤의 말을 꾸민다 (둥글게 | 말고). '-ㄹ게'(할게, 기다릴게)는 말끝이라, '이렇게·어떻게'는 뒤에서 끊어도
+# 괜찮아서(근데 왜 이렇게 | 다 맘마를 — 3-1단계 사용자 확인) 뺀다
+_KO_PROMISE_ENDINGS = ("할게", "줄게", "볼게", "갈게", "올게", "될게", "둘게", "살게", "릴게", "을게", "낼게", "칠게", "울게",
+                       "렇게", "떻게")
+
 # 이 말 앞에서 끊으면 좋다 (접속어)
 KO_CONJUNCTIONS = frozenset({
     "그리고", "그래서", "그런데", "근데", "그러니까", "그니까", "하지만", "그러면", "그럼", "그래도", "아니면", "또는", "그러나",
@@ -106,7 +125,12 @@ def _korean_cost(left: str, right: str) -> float:
             cost += SLIGHTLY_BAD
         if lb in KO_DEPENDENT_BARE and rb.startswith(_KO_DEPENDENT_PREDICATES):
             cost += BAD
-        if len(lb) >= 2 and lb.endswith("던"):  # '-던' 은 뒤의 말을 꾸민다 (봤던 | 게임, 하던 | 거)
+        if len(lb) >= 2 and lb.endswith(_KO_ADNOMINAL_ENDINGS):
+            cost += BAD
+        elif len(lb) >= 2 and lb.endswith("던"):  # '-던' 은 뒤의 말을 꾸민다 (봤던 | 게임, 하던 | 거)
+            cost += SLIGHTLY_BAD
+        if (len(lb) >= 3 and lb.endswith("게") and not lb.endswith(_KO_PROMISE_ENDINGS)
+                and lb not in KO_DEPENDENT and lb not in _KO_NOT_LIGHT_VERB):
             cost += SLIGHTLY_BAD
         if lb in KO_CONJUNCTIONS:
             cost += SLIGHTLY_BAD
@@ -120,8 +144,8 @@ def _korean_cost(left: str, right: str) -> float:
                 cost += BAD
             elif rb.startswith(_KO_LIGHT_VERB_HA):
                 cost += SLIGHTLY_BAD
-    if rb in KO_DEPENDENT:
-        cost += BAD
+    if rb in KO_DEPENDENT or rb in KO_POSITIONS or (rb.startswith("같") and rb != "같이"):
+        cost += BAD  # '같은·같아'는 앞 명사에 붙는다 (두꺼비 | 같은 — '같이'는 '함께'로도 써서 뺌)
     if rb in KO_CONJUNCTIONS:
         cost += GOOD
     return cost
@@ -205,12 +229,20 @@ def _cjk_cost(left: str, right: str, language: str | None) -> float:
 # ── 전체 ──
 
 
-def break_cost(left: str, right: str, gap: float = 0.0, language: str | None = None, joins_without_spaces: bool = False) -> float:
+def _list_item(word: str) -> bool:
+    """쉼표로 끝나는 짧은 말 — 늘어놓은 말의 하나 ("뱀, 전갈, 지네,")"""
+    return word.strip().endswith((",", "，", "、")) and 0 < len(_bare(word)) <= LIST_ITEM_CHARS
+
+
+def break_cost(left: str, right: str, gap: float = 0.0, language: str | None = None, joins_without_spaces: bool = False,
+               before: str = "") -> float:
     """낱말 left 와 right 사이에서 끊는 비용 (낮을수록 좋은 자리). gap: 두 낱말 사이 말이 쉰 시간(초).
-    left/right 는 문장부호를 빼기 전의 글자."""
+    left/right 는 문장부호를 빼기 전의 글자. before: left 바로 앞 낱말 (늘어놓은 말 가운데인지 보려고)."""
     cost = 0.0
     if ends_sentence(left):
         cost += SENTENCE_END
+    elif not joins_without_spaces and _list_item(left) and (_list_item(right) or _list_item(before)):
+        cost += SLIGHTLY_BAD  # 늘어놓은 말 가운데의 쉼표 (뱀, 전갈, | 지네,) — 한 덩어리로 둔다
     elif ends_clause(left):
         cost += CLAUSE_END
     if gap > 0.05:

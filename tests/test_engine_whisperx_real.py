@@ -175,3 +175,44 @@ def test_two_speakers_are_told_apart(tmp_path, monkeypatch):
         return next(c.speaker for c in cues if fragment in c.text.replace("\n", " "))
 
     assert [speaker_of(t) for t in ("인터뷰", "고맙습니다", "어떤 게임", "무서워요", "기대하겠습니다")] == [1, 2, 1, 2, 1]
+
+
+# ── 6단계: 대본 참고 — 말한 대본 문장은 대본 글로, 대본 글은 그 자리 소리에 맞춘다 ──
+
+
+def test_script_text_is_aligned_to_speech(tmp_path, monkeypatch):
+    """대본과 조금 다르게 말하고(말끝), 대본에 없는 말(애드리브)을 더하고, 대본 한 문장은 말하지 않는다"""
+    from clipcaption.engine.cues import prepared_segments
+    from clipcaption.engine.options import CueOptions
+    from clipcaption.engine.script import apply_script
+    from clipcaption.engine.transcript import Script
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    speech = tmp_path / "대본 말소리.aiff"
+    subprocess.run(["say", "-v", "Yuna", "-o", str(speech),
+                    "안녕하세요 여러분. 오늘은 새로운 게임을 처음부터 같이 해 보겠습니다. 와 진짜 대박이다 이거."],
+                   check=True)
+    duration = audio.probe(speech).duration
+    script = Script("대본.txt", ["안녕하세요 여러분.", "오늘은 새로운 게임을 처음부터 같이 해 볼게요.", "끝까지 함께해 주세요."])
+
+    events = []
+    transcript = transcribe(TranscribeRequest(media=speech, language="ko", script=script), on_event=events.append)
+    assert transcript.script.sentences == script.sentences
+
+    result = apply_script(transcript, prepared_segments(transcript), "use")
+    assert result.skipped == ["끝까지 함께해 주세요."]
+    text = " ".join(s.text for s in result.segments)
+    assert "해 볼게요." in text and "보겠습니다" not in text  # 대본 글
+    assert "대박" not in text and result.dropped_words >= 1  # 대본에 없는 말은 넣지 않음 (기본 — 대본 글만)
+    with_adlibs = apply_script(transcript, prepared_segments(transcript), "use", " ", True)
+    assert "대박" in " ".join(s.text for s in with_adlibs.segments)  # '애드리브 남기기'면 받아 적은 대로
+    assert result.aligned_pieces >= 1 and result.mapped_pieces == 0  # 진짜 정렬 모델로 대본 글을 맞춤
+    assert "script_align" in [e.get("stage") for e in events]
+    for piece in transcript.script.pieces:
+        for w in piece.words:
+            assert w.start is None or -0.01 <= w.start <= w.end <= duration + 0.1
+
+    cues = build_cues(transcript, CueOptions(script_mode="use"))
+    assert "볼게요" in " ".join(c.text for c in cues)
+    for prev, nxt in zip(cues, cues[1:]):
+        assert prev.end <= nxt.start

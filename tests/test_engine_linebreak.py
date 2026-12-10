@@ -3,7 +3,7 @@
 import pytest
 
 from clipcaption.engine.cues import wrap_lines
-from clipcaption.engine.linebreak import BAD, best_breaks, break_cost, greedy_count
+from clipcaption.engine.linebreak import BAD, SLIGHTLY_BAD, best_breaks, break_cost, greedy_count
 
 
 def ko(left, right, gap=0.0):
@@ -61,7 +61,7 @@ def test_korean_light_verbs_stay_with_noun():
 
 def test_korean_game_word_is_not_mistaken_for_dependent_noun():
     """'게임' 은 '게'(것이)와 다르다 — 앞에서 끊어도 된다"""
-    assert ko("새로운", "게임") < BAD
+    assert ko("오늘은", "게임") < BAD
 
 
 def test_korean_conjunction_and_connective_endings():
@@ -151,3 +151,23 @@ def test_korean_place_particle_is_not_connective():
     """'꿈에서', '거기서' 의 '서' 는 장소 조사 — '해서' 같은 이어 주는 말처럼 좋은 자리로 보지 않는다"""
     assert break_cost("꿈에서", "봤던", language="ko") == 0
     assert break_cost("먹어서", "좋아", language="ko") < 0
+
+
+def test_korean_modifier_and_position_words_stay_together():
+    """6단계 사용자 확인 (대본용 영상): "두꺼비 같은 / 독물을", "술 / 속에", "무협지 / 속", "둥글게 / 말고"가 어색함"""
+    assert ko("같은", "독물을") >= BAD  # 꾸미는 말 뒤
+    assert ko("않는", "몸이") >= BAD
+    assert ko("독물을", "술에") < ko("같은", "독물을")
+    assert ko("술", "속에") >= BAD and ko("무협지", "속") >= BAD  # 앞 명사에 붙는 자리 말 앞
+    assert ko("두꺼비", "같은") >= BAD and ko("우리", "같이") < BAD  # '같은'은 앞 명사에 붙음 ('같이'는 '함께'도)
+    assert ko("둥글게", "말고") > ko("말고", "잠겨")  # '-게'로 꾸미는 말 뒤
+    assert ko("이렇게", "다") < SLIGHTLY_BAD and ko("할게", "그럼") < SLIGHTLY_BAD  # 이렇게·약속하는 말끝은 괜찮음
+    assert ko("오늘은", "앞으로") < BAD  # 홀로 쓰는 '앞으로'
+
+
+def test_list_of_items_is_kept_together():
+    """늘어놓은 말 가운데의 쉼표("뱀, 전갈, | 지네,")는 좋은 자리가 아니다. 나열이 끝난 뒤나 다른 쉼표는 그대로"""
+    assert break_cost("전갈,", "지네,", language="ko") > 0
+    assert break_cost("지네,", "도마뱀", language="ko", before="전갈,") > 0
+    assert break_cost("있고,", "전갈은", language="ko") < 0
+    assert break_cost("그래서,", "우리는", language="ko") < 0

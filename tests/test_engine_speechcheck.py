@@ -66,6 +66,9 @@ def test_normalize_ignores_spaces_marks_and_case():
     (seg([("ㅋㅋㅋ", 40.0, 40.5)], relisten=True), "language"),
     (seg([("구독과", 40.0, 40.4), ("좋아요", 40.4, 40.9)], relisten=True), "hallucination"),
     (seg([("감사합니다", 40.0, 40.6)], relisten=True, no_speech_prob=0.7), "hallucination"),
+    (seg([("안녕히", 40.0, 40.2), ("계세요.", 40.2, 40.3)], relisten=True, no_speech_prob=0.97, avg_logprob=-0.59),
+     "hallucination"),  # 대본용 영상(녹음 원본)의 숨소리 자리
+    (seg([("날씨였습니다.", 40.0, 40.9)], relisten=True, no_speech_prob=0.96, avg_logprob=-0.72), "hallucination"),
     (seg([("뭐야", 40.0, 40.4)], relisten=True, no_speech_prob=0.8, avg_logprob=-1.4), "whisper_no_speech"),
     (seg([("뭐야", 40.0, 40.4)], vad=0.05, relisten=True), "no_speech"),
     (seg([("예에에에에에에에에에에에에에에", 40.0, 41.4)], relisten=True, compression_ratio=3.06), "repetitive"),
@@ -279,3 +282,190 @@ def test_candidate_whisper_itself_is_unsure_about_is_dropped():
     real = seg([("와우!", 137.16, 137.82)], relisten=True, vad=0.95, avg_logprob=-0.36, no_speech_prob=0.09)
     assert sc.candidate_problem(breath, "ko") == "unsure"
     assert sc.candidate_problem(real, "ko") is None
+
+
+# ── 끊고 다시 읽은 말 (6단계 사용자 대본용 영상 — 편집 전 내레이션 녹음) ──
+
+
+def test_candidate_in_a_gap_between_words_goes_into_the_sentence():
+    """Whisper 는 끊고 다시 읽은 말을 한 번만 적는다: "오늘 제가 [멈춤] 오늘 제가 들려드릴…" → "오늘(1.7초) 제가(4.4초)
+    들려드릴…". 그 빈틈을 다시 들은 "제가 오늘"은 받아 적은 낱말과 겹치지 않으므로 문장 안에 시간 순서로 넣는다."""
+    main = seg([("오늘", 1.69, 1.93), ("제가", 4.40, 4.58), ("들려드릴", 4.68, 5.11), ("이야기는", 5.17, 5.61),
+                ("세", 5.79, 5.89), ("가지입니다.", 5.93, 6.27)])
+    gap = seg([("제가", 2.02, 2.22), ("오늘", 4.07, 4.25)], relisten=True)
+    t = Transcript("ko", [main, gap])
+    selection = sc.select_segments(t)
+    assert texts(selection.segments) == ["오늘 제가 오늘 제가 들려드릴 이야기는 세 가지입니다."]
+    assert texts(selection.added) == ["제가 오늘"] and selection.rejected == []
+    cues = build_cues(t, CueOptions(max_lines=2))
+    assert [c.text.replace("\n", " ") for c in cues] == ["오늘 제가", "오늘 제가 들려드릴 이야기는 세 가지입니다."]
+
+
+def test_repeated_word_in_a_gap_is_not_a_duplicate():
+    """빈틈에서 다시 읽은 짧은 말은 같은 문장에 같은 낱말이 있어도 넣는다 ("무서운 [멈춤] 무서운 자연을")"""
+    main = seg([("담금주에는", 627.5, 628.4), ("무서운", 628.85, 629.75), ("자연을", 631.07, 631.39)])
+    gap = seg([("무서운", 630.62, 630.90)], relisten=True)
+    selection = sc.select_segments(Transcript("ko", [main, gap]))
+    assert texts(selection.segments) == ["담금주에는 무서운 무서운 자연을"]
+
+
+def test_candidate_inside_a_word_is_still_an_overlap():
+    """빈틈이 아니라 받아 적은 낱말 자리에 든 후보는 같은 소리를 다시 들은 것 ("우와" 자리의 "와")"""
+    main = seg([("어", 14.9, 15.1), ("우와", 15.77, 15.81), ("가자", 16.5, 16.8)])
+    inside = seg([("와", 15.77, 15.79)], relisten=True)
+    selection = sc.select_segments(Transcript("ko", [main, inside]))
+    assert texts(selection.segments) == ["어 우와 가자"]
+    assert [why for _c, why in selection.rejected] == ["overlap"]
+
+
+def test_candidate_without_word_times_is_an_overlap():
+    """단어 시간 맞추기 모델이 없는 언어는 낱말 시간이 없어 빈틈을 알 수 없다 → 겹치는 후보는 예전처럼 같은 소리
+    (6단계 최종 검토: 빈틈에 넣으려다 낱말이 없어 멈추던 것)"""
+    main = Segment(10.0, 14.0, "받아 적은 문장", [], vad=0.9)
+    cand = Segment(12.0, 12.8, "다시 들은 말", [], vad=0.9, relisten=True,
+                   confidence={"avg_logprob": -0.2, "no_speech_prob": 0.1})
+    selection = sc.select_segments(Transcript("ko", [main, cand], aligned=False))
+    assert texts(selection.segments) == ["받아 적은 문장"]
+    assert [why for _c, why in selection.rejected] == ["overlap"]
+
+
+def test_long_repeated_sentence_is_another_reading():
+    """8음절 이상인 후보는 2초 안에 같은 말이 있어도 넣는다 — 같은 문장을 다시 읽은 것
+    ("전갈독의 주요 성분은 단백질입니다."를 두 번). 짧은 외침은 여전히 같은 말을 두 번 들은 것 (위)."""
+    first = seg([("전갈독의", 337.0, 337.6), ("주요", 337.7, 337.9), ("성분은", 338.0, 338.4),
+                 ("단백질입니다.", 338.6, 340.5)])
+    again = seg([("전갈독의", 340.64, 341.29), ("주요", 341.49, 341.67), ("성분은", 341.73, 342.17),
+                 ("단백질입니다.", 342.53, 344.07)], relisten=True)
+    selection = sc.select_segments(Transcript("ko", [first, again]))
+    assert texts(selection.segments) == ["전갈독의 주요 성분은 단백질입니다."] * 2
+
+
+def quiet_recording(parts, total=30.0):
+    """조용한 녹음의 목소리 크기: [(시작, 끝, dB), …] 그 밖은 -75dB"""
+    import base64
+
+    from clipcaption.engine.transcript import VoiceLevels
+
+    values = [next((d for a, b, d in parts if a <= k / 100 < b), -75) + 100 for k in range(int(total * 100))]
+    return VoiceLevels(0.0, 0.01, base64.b64encode(bytes(values)).decode("ascii"))
+
+
+def test_words_squeezed_into_silence_are_dropped():
+    """Whisper 가 끊긴 말 뒤에 다시 읽은 말까지 적어 두면, 정렬이 그 낱말을 문장 끝 조용한 곳에 몰아 넣는다:
+    "사람이 정말 무협지 속 만독불침처럼" — 말한 것은 "…무협지 속"까지, "만독불침처럼"은 0.2초에 6음절 (소리 없음).
+    목소리가 없는 곳의 그 낱말을 빼고, 다시 읽은 곳(17.6초~)의 후보를 넣는다."""
+    main = Segment(15.11, 17.0, "사람이 정말 무협지 속 만독불침처럼.", [
+        Word("사람이", 15.11, 15.43, 1.0), Word("정말", 15.49, 15.88, 0.95), Word("무협지", 16.26, 16.64, 0.92),
+        Word("속", 16.76, 16.78, 0.0), Word("만독불침처럼.", 16.80, 17.0, 0.13)], vad=1.0)
+    retake = seg([("사람이", 17.57, 17.91), ("정말", 17.97, 18.31), ("무협지", 18.61, 18.97), ("속", 19.07, 19.15),
+                  ("만독불침", 19.27, 19.88)], relisten=True)
+    voice = quiet_recording([(15.1, 16.75, -15), (17.55, 19.9, -15)])
+    t = Transcript("ko", [main, retake], voice=voice)
+    selection = sc.select_segments(t)
+    assert texts(selection.segments) == ["사람이 정말 무협지 속.", "사람이 정말 무협지 속 만독불침"]
+    assert [w.text for w in selection.unvoiced] == ["만독불침처럼."]
+    from clipcaption.engine.cli import describe_selection
+    assert any("목소리가 없거나 너무 짧은 곳에 붙어 있던 낱말 1개" in line and "만독불침처럼" in line
+               for line in describe_selection(selection))
+    t.voice = None  # 목소리 크기를 모르면 (예전 결과) 빼지 않는다
+    assert texts(sc.select_segments(t).segments)[0] == "사람이 정말 무협지 속 만독불침처럼."
+
+
+def test_well_timed_words_in_silence_are_kept():
+    """정렬이 제대로 된(빠르지 않고 점수가 높은) 낱말은 목소리 크기가 낮아도 빼지 않는다 (작게 말한 끝말)"""
+    main = seg([("그래서", 1.0, 1.4), ("그랬구나", 1.5, 2.1)], score=0.9)
+    t = Transcript("ko", [main], voice=quiet_recording([(1.0, 1.4, -15)]))
+    assert texts(sc.select_segments(t).segments) == ["그래서 그랬구나"]
+
+
+# ── 다시 읽기 조각 (끊고 다시 읽은 곳을 나눠 다시 받아 적은 것) ──
+
+
+def piece(spec, of, **confidence):
+    s = seg(spec, relisten=True, **{"avg_logprob": -0.2, "no_speech_prob": 0.1, **confidence})
+    s.retake_of = of
+    return s
+
+
+def test_retake_pieces_replace_a_sentence_that_dropped_a_repeat():
+    """"흥미진진한"을 두 번 읽었는데 Whisper 는 한 번만 적음 (사용자 확인 0:49) → 나눠 다시 들은 조각들을 쓴다.
+    같은 낱말은 받아 적은 글자를 쓴다 ("독..." — 조각은 "돕구,"로 잘못 들음)"""
+    main = seg([("흥미진진한", 49.38, 51.63), ("중국과", 51.74, 52.1), ("독...", 52.18, 52.28)])
+    first = piece([("흥미진진한", 49.35, 50.06)], 49.38)
+    second = piece([("흥미진진한", 50.95, 51.63), ("중국과", 51.74, 52.1), ("돕구,", 52.18, 52.40)], 49.38)
+    selection = sc.select_segments(Transcript("ko", [main, first, second]))
+    assert texts(selection.segments) == ["흥미진진한", "흥미진진한 중국과 독..."]
+    assert [(m.text, len(p)) for m, p in selection.retakes] == [("흥미진진한 중국과 독...", 2)]
+    assert selection.segments[1].words[0].start == 50.95
+    from clipcaption.engine.cli import describe_selection
+    assert any(line.startswith("끊고 다시 읽은 곳 1곳") and "흥미진진한 / 흥미진진한 중국과 독..." in line
+               for line in describe_selection(selection))
+
+
+def test_retake_pieces_may_leave_out_a_word_stretched_into_the_pause():
+    """"…하는 야망이..." — 실제로는 "…하는"에서 끊고 "그들의 힘을…"부터 다시 읽음. 끝 낱말 하나는 조각에 없어도 된다"""
+    main = seg([("이용하고자", 171.74, 172.42), ("하는", 172.56, 172.68), ("야망이...", 172.76, 174.12)])
+    parts = [piece([("이용하고자", 171.74, 172.40), ("하는", 172.50, 172.70)], 171.74),
+             piece([("그들의", 173.80, 174.15)], 171.74)]
+    selection = sc.select_segments(Transcript("ko", [main] + parts))
+    assert texts(selection.segments) == ["이용하고자 하는", "그들의"]
+
+
+@pytest.mark.parametrize("pieces, why", [
+    ([[("이용하고자", 171.74, 172.40)], [("그들의", 173.80, 174.15)]], "가운데 낱말이 없음"),
+    ([[("이용하고자", 171.74, 172.40), ("하는", 172.5, 172.7), ("야망이", 172.8, 173.2)]], "더 들은 말이 없음"),
+])
+def test_retake_pieces_not_used(pieces, why):
+    """조각이 받아 적은 낱말을 (처음·끝 하나 말고) 빠뜨렸거나, 더 들은 말이 없으면 받아 적은 그대로 둔다"""
+    main = seg([("이용하고자", 171.74, 172.42), ("하는", 172.56, 172.68), ("야망이", 172.76, 173.2)])
+    selection = sc.select_segments(Transcript("ko", [main] + [piece(p, 171.74) for p in pieces]))
+    assert texts(selection.segments) == ["이용하고자 하는 야망이"], why
+    assert selection.retakes == []
+
+
+def test_hallucinated_retake_piece_is_dropped():
+    """혼자 들으면 지어낸 말이 나오는 조각은 빼고 판단한다 (Whisper 확신 -1 미만)"""
+    main = seg([("오늘", 1.69, 1.93), ("제가", 4.40, 4.58)])
+    parts = [piece([("오늘", 1.67, 1.9), ("제가", 2.0, 2.2)], 1.69), piece([("시청해", 3.0, 3.3)], 1.69, avg_logprob=-1.5),
+             piece([("오늘", 4.07, 4.25), ("제가", 4.4, 4.58)], 1.69)]
+    selection = sc.select_segments(Transcript("ko", [main] + parts))
+    assert texts(selection.segments) == ["오늘 제가", "오늘 제가"]
+    assert [why for _c, why in selection.rejected] == ["unsure"]
+
+
+def test_relistened_words_right_after_a_retake_piece_are_kept():
+    """조각 바로 뒤 빈틈에서 다시 들은 말은 조각과 낱말이 겹치지 않으면 다른 말이다 — 뺄 것이 아니라 넣는다
+    (사용자 대본용 영상 7:19 "독의 양 [끊김] 양과 농도도 제각기 다 다르죠")"""
+    main = seg([("흥미진진한", 49.38, 51.63), ("중국과", 51.74, 52.1)])
+    parts = [piece([("흥미진진한", 49.35, 50.06)], 49.38),
+             piece([("흥미진진한", 50.95, 51.63), ("중국과", 51.74, 52.1)], 49.38)]
+    after = seg([("이야기", 52.095, 52.5)], relisten=True)
+    selection = sc.select_segments(Transcript("ko", [main] + parts + [after]))
+    assert " ".join(texts(selection.segments)) == "흥미진진한 흥미진진한 중국과 이야기"
+    assert selection.rejected == []
+
+
+def guessed_case(last_word, voice_parts):
+    main = seg([("하는", 172.56, 172.68), ("야망이...", 172.76, 174.12)])
+    parts = [piece([("하는", 172.5, 172.7)], 172.56),
+             piece([("그들의", 173.84, 174.18), ("야망이", 175.91, 176.33)], 172.56)]
+    parts[-1].words.append(last_word)
+    t = Transcript("ko", [main] + parts, voice=quiet_recording(voice_parts, total=180))
+    return sc.select_segments(t)
+
+
+def test_word_made_up_from_a_cut_off_sound_is_dropped():
+    """조각 끝에 더 들은 낱말인데 그 자리 목소리가 음절에 비해 너무 짧으면 뺀다 — 사용자 대본용 영상 2:56
+    "야망이 [반… 끊김]"의 0.14초 소리를 Whisper 가 "발생합니다"(5음절, 0.12초, 정렬 점수 0.17)로 적음"""
+    voice = [(172.5, 172.7, -15), (173.84, 174.18, -15), (175.91, 176.33, -15), (176.4, 176.54, -20)]
+    selection = guessed_case(Word("발생합니다.", 176.41, 176.53, 0.17, 0.96), voice)
+    assert texts(selection.segments) == ["하는", "그들의 야망이..."]
+    assert [w.text for w in selection.unvoiced] == ["발생합니다."]
+
+
+def test_short_word_with_enough_voice_is_kept():
+    """정렬이 끝에 몰아 붙였어도 그 뒤로 목소리가 이어지면(정렬은 보통 일찍 끝남) 진짜 말 — 남긴다"""
+    voice = [(172.5, 172.7, -15), (173.84, 174.18, -15), (175.91, 176.33, -15), (176.4, 176.75, -20)]
+    selection = guessed_case(Word("거죠.", 176.41, 176.47, 0.1, 0.96), voice)
+    assert texts(selection.segments) == ["하는", "그들의 야망이... 거죠."]
+    assert selection.unvoiced == []

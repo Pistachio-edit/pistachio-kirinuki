@@ -11,7 +11,7 @@ from clipcaption.engine.options import CueOptions, RecognitionOptions
 
 def test_builtin_presets_match_spec():
     names = [p.name for p in presets.BUILTIN_PRESETS]
-    assert names == ["일반 영상", "숏폼", "게임 방송", "인터뷰·대화"]
+    assert names == ["일반 영상", "숏폼", "게임 방송", "인터뷰·대화", "대본 그대로", "대본 참고"]
     general = presets.get_preset("일반 영상")
     assert general.cues == CueOptions() and general.recognition == RecognitionOptions()  # 일반 영상 = 기본값
     shortform = presets.get_preset("숏폼")
@@ -20,6 +20,15 @@ def test_builtin_presets_match_spec():
     # 앞 여분 없음 — 말보다 먼저 나오는 것은 게임 방송에 어울리지 않는다 (2026-12-09 사용자 확인)
     assert (game.cues.lead_in_ms, game.cues.lead_out_ms) == (0, 300) and game.cues.chain
     assert not game.cues.remove_fillers and not game.cues.remove_repeats  # 반응·강조는 그대로
+    # 대본 프리셋 둘 (6단계): 대본 쓰는 방법 + 대본 영상에 맞는 시간 (뒤 여분 0.5초, 이어 붙이기 — 사용자 확인)
+    scripted = presets.get_preset("대본 그대로")
+    assert scripted.cues == CueOptions(script_mode="use", lead_out_ms=500, chain=True, long_lines=True)
+    assert scripted.recognition == RecognitionOptions()
+    assert presets.get_preset("script").name == "대본 그대로"
+    assert presets.get_preset("대본 참고").cues == CueOptions(script_mode="correct", lead_out_ms=500, chain=True,
+                                                         long_lines=True)
+    assert presets.get_preset("script_correct").name == "대본 참고"
+    assert CueOptions().script_mode == "correct" and not CueOptions().script_adlibs
     assert all(p.builtin and p.description for p in presets.BUILTIN_PRESETS)
 
 

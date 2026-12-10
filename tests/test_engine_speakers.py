@@ -133,7 +133,7 @@ def test_speaker_options_do_nothing_without_diarization():
                             speakers=SpeakerChoices(excluded=frozenset({1})))) == plain
 
 
-# ── 인식 결과 파일 (형식 2) ──
+# ── 인식 결과 파일 (형식 2 — 6단계부터 3, 대본은 test_engine_script.py) ──
 
 
 def test_transcript_saves_speaker_turns_and_new_fields():
@@ -141,7 +141,7 @@ def test_transcript_saves_speaker_turns_and_new_fields():
     t.segments.append(Segment(5.0, 5.4, "와우", [Word("와우", 5.0, 5.4, 0.8, 0.7)], vad=0.7, relisten=True,
                               confidence={"avg_logprob": -0.3, "no_speech_prob": 0.1}))
     data = json.loads(json.dumps(t.to_dict()))
-    assert data["format"] == 2
+    assert data["format"] >= 2
     again = Transcript.from_dict(data)
     assert again.speaker_turns == t.speaker_turns and again.diarized
     last = again.segments[-1]

@@ -37,6 +37,8 @@ PROFANITY_MODES = ("off", "mask", "remove")  # 비속어: 끄기 / ***로 가리
 NUMBER_STYLES = ("keep", "digits", "hangul")  # 숫자 표기: 그대로 / 아라비아 숫자로 / 한글로 (한국어만)
 SOUND_TAG_MODES = ("keep", "remove")  # 소리 태그 (웃음)·[음악]: 유지 / 제거
 SPEAKER_LABEL_MODES = ("off", "prefix")  # 화자 표시: 표시 안 함 / 자막 앞에 [화자1] (SPEC.md 4.1 화자)
+# 대본을 쓰는 방법 (SPEC.md 4.1 '대본 파일 참고', 6단계): 대본 그대로 사용 / 대본 참고 교정. 대본 파일은 파일마다 넣는다
+SCRIPT_MODES = ("use", "correct")
 
 # 고급 옵션 (SPEC.md 4.1 '고급 옵션').
 # '정확도/속도' 옵션은 없다: 늘 가장 정확한 설정(Whisper 가 후보 5개를 비교, workers/whisperx_worker.py
@@ -51,6 +53,7 @@ _CHOICES: dict[str, tuple[str, tuple[str, ...]]] = {
     "numbers": ("숫자 표기", NUMBER_STYLES),
     "sound_tags": ("소리 태그", SOUND_TAG_MODES),
     "speaker_labels": ("화자 표시", SPEAKER_LABEL_MODES),
+    "script_mode": ("대본 쓰는 방법", SCRIPT_MODES),
 }
 
 # 화면·명령줄에 보일 이름 (GUI 9단계도 이것을 쓴다)
@@ -67,6 +70,7 @@ OPTION_LABELS: dict[str, str] = {
     "keep_exclamation": "느낌표(!) 넣기",
     "max_chars_per_line": "줄당 최대 글자 수",
     "max_lines": "자막당 최대 줄 수",
+    "long_lines": "한 줄 길게 (대본 영상)",
     "natural_breaks": "자연스러운 줄바꿈",
     "balance_lines": "줄 길이 균형",
     "sentence_split": "문장 단위 분리",
@@ -84,6 +88,8 @@ OPTION_LABELS: dict[str, str] = {
     "speaker_labels": "화자 표시",
     "speaker_split": "화자가 바뀌면 새 자막",
     "speaker_dash": "대시 표시 (대화)",
+    "script_mode": "대본 쓰는 방법",
+    "script_adlibs": "애드리브 남기기 (대본 그대로 사용)",
     "diarize": "화자 구분",
     "speech_sensitivity": "음성 감지 민감도",
     "hint": "인식 힌트 문장",
@@ -93,6 +99,7 @@ CHOICE_LABELS: dict[str, dict[str, str]] = {
     "numbers": {"keep": "그대로", "digits": "아라비아 숫자로", "hangul": "한글로"},
     "sound_tags": {"keep": "유지", "remove": "제거"},
     "speaker_labels": {"off": "표시 안 함", "prefix": "자막 앞에 [화자1]"},
+    "script_mode": {"use": "대본 그대로 사용", "correct": "대본 참고 교정"},
     "speech_sensitivity": {"low": "낮음 (게임 소리·잡음을 덜 잡음)", "normal": "보통",
                            "high": "높음 (작은 목소리까지 잡음)"},
 }
@@ -120,7 +127,8 @@ _INT_FIELDS = {"max_chars_per_line", "max_lines", "shortform_words", "lead_in_ms
 _BOOL_FIELDS = {
     "remove_fillers", "remove_repeats", "apply_replacements",
     "keep_period", "keep_comma", "keep_question", "keep_exclamation",
-    "natural_breaks", "balance_lines", "sentence_split", "chain", "speaker_split", "speaker_dash",
+    "natural_breaks", "balance_lines", "sentence_split", "chain", "speaker_split", "speaker_dash", "script_adlibs",
+    "long_lines",
 }
 
 
@@ -142,7 +150,10 @@ class CueOptions:
 
     # ── 글자 수·줄 수 ──
     max_chars_per_line: int | None = None  # None → 언어별 기본값 (cues.default_max_chars)
-    max_lines: int = 2
+    max_lines: int = 1  # 2026-12-10 사용자 결정: 모든 프리셋 기본 한 줄 (원하면 2~3줄)
+    # 줄당 최대 글자 수가 '언어별 기본값'일 때 한국어·일본어·중국어의 한 줄을 길게 (한국어 16 → 24자 — cues.py).
+    # 대본 영상은 말이 길게 이어져 16자면 너무 잘게 나뉜다 (2026-12-10 사용자 확인). 다른 언어는 원래 한 줄 42자
+    long_lines: bool = False
 
     # ── 줄바꿈 ──
     natural_breaks: bool = True  # 끊기 좋은 자리를 골라 줄을 바꾼다 (linebreak.py)
@@ -168,6 +179,13 @@ class CueOptions:
     speaker_labels: str = "off"  # 화자 표시: off / prefix (자막 앞에 "[화자1] ", 한 자막 안에서 바뀌면 그 자리에도)
     speaker_split: bool = True  # 화자가 바뀌면 새 자막 (서로 다른 화자의 말을 한 자막에 섞지 않음)
     speaker_dash: bool = False  # 대시 표시: 짧게 주고받는 두 화자의 말을 한 자막에 "- 안녕\n- 반가워" 로
+
+    # ── 대본 (대본 파일을 넣었을 때만 — SPEC.md 4.1 '대본 파일 참고', 6단계. 대본 파일은 파일마다 넣는다) ──
+    # use: 말한 대본 문장은 대본 글을 그대로 쓰고 시간만 말소리에 맞춤, 대본에 없는 말은 뺌 / correct: 받아 적은 글에서
+    # 발음이 비슷하게 틀린 낱말만 대본 글로 고침 (대본에 없는 말은 받아 적은 대로). 말하지 않은 대본 문장은 건너뜀
+    script_mode: str = "correct"
+    # 대본 그대로 사용에서 대본에 없는 4음절 이상 말(애드리브)을 받아 적은 대로 남긴다 (끄면 대본 글만 — 사용자 결정)
+    script_adlibs: bool = False
 
     def __post_init__(self) -> None:
         for name, (label, allowed) in _CHOICES.items():

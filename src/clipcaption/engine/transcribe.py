@@ -2,6 +2,8 @@
 
 AI 는 엔진 전용 가상환경의 파이썬으로 따로 실행한다 (workers/<엔진>_worker.py).
 앱 쪽은 진행 상황(한 줄에 JSON 하나)을 읽어 on_event 로 넘기고, 끝나면 결과 JSON 을 읽는다.
+대본을 함께 넣으면 (6단계) 받아 적은 뒤 대본과 맞춰 보고(engine/script.py), 대본 글이 받아 적은 글과 다른 조각만
+AI 작업 프로세스를 한 번 더 실행해 대본 글의 단어 시간을 맞춰 인식 결과에 함께 저장한다 ('대본 그대로 사용'에 씀).
 """
 
 from __future__ import annotations
@@ -20,10 +22,12 @@ from pathlib import Path
 from clipcaption.common import paths
 from clipcaption.common.secrets import SecretStoreError
 from clipcaption.engine import accel, audio, hf_token
+from clipcaption.engine.cues import prepared_segments
 from clipcaption.engine.envs import EngineEnv, EngineEnvError, get_env
 from clipcaption.engine.options import RecognitionOptions
 from clipcaption.engine.process import hidden_window_flags
-from clipcaption.engine.transcript import Transcript
+from clipcaption.engine.script import plan_alignment
+from clipcaption.engine.transcript import Script, Transcript, Word
 
 WORKERS_DIR = Path(__file__).resolve().parent / "workers"
 
@@ -51,6 +55,8 @@ class TranscribeRequest:
     recognition: RecognitionOptions = RecognitionOptions()  # 화자 구분, 고급 옵션(음성 감지 민감도, 인식 힌트)
     # 빠진 말 다시 듣기 (SPEC.md 3장 — 5단계, 늘 켜짐). 끄는 것은 시험·자동 테스트용
     relisten: bool = True
+    # 함께 넣은 대본 (6단계 — script.load_script 로 읽은 것). 번역 자막에는 쓰지 않는다
+    script: Script | None = None
 
 
 def worker_script(engine: str) -> Path:
@@ -192,6 +198,9 @@ def transcribe(request: TranscribeRequest, on_event: EventCallback | None = None
         }
         token = diarize_token(on_event) if request.recognition.diarize else None
         data = run_worker(env, job, job_dir, on_event, {"HF_TOKEN": token} if token else None)
+        transcript = Transcript.from_worker_output(data)
+        if request.script is not None and not request.translate:
+            transcript.script = align_script(env, plan, transcript, request.script, wav, job_dir, on_event)
     except audio.AudioError as error:
         raise TranscribeError(str(error)) from None
     except EngineEnvError as error:
@@ -199,10 +208,45 @@ def transcribe(request: TranscribeRequest, on_event: EventCallback | None = None
     finally:
         shutil.rmtree(job_dir, ignore_errors=True)  # 뽑은 소리 등 임시 파일은 끝나면 지운다
 
-    transcript = Transcript.from_worker_output(data)
     if request.start:
         transcript = transcript.shifted(request.start)
     transcript.keyframe_offset = audio.keyframe_offset(media)  # Premiere용 자막에 쓴다 (SPEC.md 4.3)
     transcript.info["recognition"] = request.recognition.to_dict()  # 어떤 고급 옵션으로 받아 적었는지 남긴다
     transcript.info["plan"] = {"key": plan.key, "label": plan.label}
     return transcript
+
+
+def align_script(env: EngineEnv, plan: accel.RunPlan, transcript: Transcript, script: Script, wav: Path,
+                 job_dir: Path, on_event: EventCallback | None = None) -> Script:
+    """대본을 받아 적은 말과 맞춰 보고, 대본 글이 다른 조각은 그 자리 소리에 대본 글을 맞춰 둔다 (6단계).
+    시간은 뽑은 소리 기준 (구간만 처리했으면 transcribe 가 나중에 원본 파일 기준으로 옮긴다).
+    맞추지 못해도(정렬 모델이 없는 언어, AI 오류) 대본은 그대로 붙인다 — 자막을 만들 때 받아 적은 말의 시간을 옮겨 쓴다."""
+    attached = Script(script.name, list(script.sentences))
+    if not transcript.aligned or not transcript.language:
+        return attached  # 단어 시간 맞추기 모델이 없는 언어 — '대본 그대로 사용'을 쓸 수 없다 (script.apply_script)
+    transcript.script = attached
+    joiner = "" if transcript.joins_without_spaces else " "  # 자막을 만들 때와 같게 (script.apply_script)
+    pieces = plan_alignment(transcript, prepared_segments(transcript, joiner), joiner)
+    if not pieces:
+        return attached
+    job = {
+        "task": "align",
+        "audio": str(wav),
+        "language": transcript.language,
+        "models_dir": str(paths.models_dir()),
+        **plan.job_fields(),
+        "pieces": [{"start": p.start, "end": p.end, "text": p.text} for p in pieces],
+    }
+    try:
+        data = run_worker(env, job, job_dir, on_event)
+    except TranscribeError as error:  # 받아 적은 결과는 살린다
+        if on_event:
+            on_event({"event": "note", "message": f"대본 글에 시간을 맞추지 못해 받아 적은 말의 시간을 옮겨 씁니다 ({error})"})
+        return attached
+    results = data.get("pieces") or []
+    for piece, result in zip(pieces, results):
+        if result.get("ok"):
+            piece.words = [Word(str(w.get("word", "")), w.get("start"), w.get("end"), w.get("score"))
+                           for w in result.get("words", [])]
+    attached.pieces = [p for p in pieces if p.words]
+    return attached

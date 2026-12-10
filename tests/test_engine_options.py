@@ -10,7 +10,7 @@ from clipcaption.engine.options import FRAME_RATES, CueOptions, OptionError
 def test_defaults_match_spec_table():
     o = CueOptions()
     assert (o.keep_period, o.keep_comma, o.keep_question, o.keep_exclamation) == (True, True, True, True)
-    assert o.max_chars_per_line is None and o.max_lines == 2
+    assert o.max_chars_per_line is None and o.max_lines == 1  # 2026-12-10 사용자 결정: 기본 한 줄
     assert o.natural_breaks and o.balance_lines and o.sentence_split
     assert o.shortform_words is None and o.pause_split == 1.0
     assert (o.lead_in_ms, o.lead_out_ms) == (0, 0)

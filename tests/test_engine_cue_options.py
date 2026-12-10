@@ -88,8 +88,10 @@ def test_more_room_means_fewer_cues():
 def test_natural_breaks_on_off():
     t = Transcript("ko", [seg([("근데", 0.0, 0.2), ("왜", 0.25, 0.4), ("이렇게", 0.45, 0.8), ("다", 0.85, 0.9),
                                ("맘마를", 0.95, 1.3), ("좋아하세요", 1.35, 1.9)])])
-    assert texts(build_cues(t)) == ["근데 왜 이렇게\n다 맘마를 좋아하세요"]
-    assert texts(build_cues(t, CueOptions(natural_breaks=False))) == ["근데 왜 이렇게 다\n맘마를 좋아하세요"]
+    assert texts(build_cues(t, CueOptions(max_lines=2))) == ["근데 왜 이렇게\n다 맘마를 좋아하세요"]
+    assert texts(build_cues(t, CueOptions(natural_breaks=False, max_lines=2))) == ["근데 왜 이렇게 다\n맘마를 좋아하세요"]
+    # 기본은 한 줄 (2026-12-10 사용자 결정) — 끊기 좋은 자리에서 자막을 나눈다
+    assert texts(build_cues(t)) == ["근데 왜 이렇게", "다 맘마를 좋아하세요"]
 
 
 def test_natural_break_prefers_sentence_end_when_splitting_cues():
@@ -103,16 +105,16 @@ def test_natural_break_prefers_sentence_end_when_splitting_cues():
 def test_balance_on_off():
     t = Transcript("ko", [seg([("오늘은", 0.0, 0.3), ("정말", 0.35, 0.5), ("재미있는", 0.55, 0.9),
                                ("게임을", 0.95, 1.2), ("해볼", 1.25, 1.4), ("거예요", 1.45, 1.8)])])
-    balanced = build_cues(t, CueOptions(natural_breaks=False))[0].text.split("\n")
-    filled = build_cues(t, CueOptions(natural_breaks=False, balance_lines=False))[0].text.split("\n")
+    balanced = build_cues(t, CueOptions(natural_breaks=False, max_lines=2))[0].text.split("\n")
+    filled = build_cues(t, CueOptions(natural_breaks=False, balance_lines=False, max_lines=2))[0].text.split("\n")
     assert abs(len(balanced[0]) - len(balanced[1])) < abs(len(filled[0]) - len(filled[1]))
     assert filled == ["오늘은 정말 재미있는 게임을", "해볼 거예요"]
 
 
 def test_sentence_split_on_off():
     t = game_transcript()
-    on = texts(build_cues(t))
-    off = texts(build_cues(t, CueOptions(sentence_split=False)))
+    on = texts(build_cues(t, CueOptions(max_lines=2)))
+    off = texts(build_cues(t, CueOptions(sentence_split=False, max_lines=2)))
     assert "지린다 지린다 여기 뭘까?" in on  # 문장마다 따로
     assert "우와 진짜? 대박!" in on  # 1초도 보여 줄 수 없는 짧은 문장들은 합친다
     assert len(off) < len(on)  # 말이 이어지는 짧은 문장들은 한 자막에
@@ -167,8 +169,8 @@ def test_japanese_line_never_starts_with_small_kana_or_punctuation():
 def test_max_duration_splits_slow_speech():
     words = [(w, i * 1.0, i * 1.0 + 0.8) for i, w in enumerate(["천천히", "말하면", "자막이", "길어", "지는데", "요"])]
     t = Transcript("ko", [seg(words)])
-    default = build_cues(t, CueOptions(pause_split=2.0))
-    short = build_cues(t, CueOptions(pause_split=2.0, max_duration=3.0))
+    default = build_cues(t, CueOptions(pause_split=2.0, max_lines=2))
+    short = build_cues(t, CueOptions(pause_split=2.0, max_duration=3.0, max_lines=2))
     assert len(default) == 1 and default[0].end - default[0].start <= 7.0
     assert len(short) > 1 and all(c.end - c.start <= 3.0 for c in short)
 
@@ -201,8 +203,8 @@ def test_english_natural_break_with_long_lines():
     (Mac 음성 합성 시험: 'I think the first boss is in the / basement, …' 가 나왔었다)"""
     words = "I think the first boss is in the basement, so let's be careful.".split()
     t = Transcript("en", [seg([(w, i * 0.3, i * 0.3 + 0.25) for i, w in enumerate(words)])])
-    assert texts(build_cues(t)) == ["I think the first boss is in the basement,\nso let's be careful."]
-    assert texts(build_cues(t, CueOptions(natural_breaks=False))) == [
+    assert texts(build_cues(t, CueOptions(max_lines=2))) == ["I think the first boss is in the basement,\nso let's be careful."]
+    assert texts(build_cues(t, CueOptions(natural_breaks=False, max_lines=2))) == [
         "I think the first boss is in the\nbasement, so let's be careful."
     ]
 
@@ -254,3 +256,20 @@ def test_shortform_splits_at_natural_place():
 
 def test_shortform_long_words_still_follow_word_count():
     assert shortform(["외계인들이", "소들을", "납치한다는"]) == ["외계인들이", "소들을 납치한다는"]
+
+
+def test_long_lines_for_script_videos():
+    """한 줄 길게 (대본 프리셋 — 6단계 사용자 확인: 16자면 "지네, 도마뱀, 두꺼비 같은 / 독물을 술에…"처럼 어색하게,
+    너무 잘게 나뉨): 언어별 기본 글자 수만 늘린다 (한국어 16 → 24, 영어는 원래 42 그대로). 직접 정한 글자 수가 먼저"""
+    from clipcaption.engine.cues import default_max_chars
+
+    assert (default_max_chars("ko"), default_max_chars("ko", True)) == (16, 24)
+    assert default_max_chars("en", True) == default_max_chars("en") == 42
+    words = "중국 사람들은 왜 뱀, 전갈, 지네, 도마뱀, 두꺼비 같은 동물을 술에 담궈마셨을까요?".split()
+    t = Transcript("ko", [seg([(w, i * 0.4, i * 0.4 + 0.3) for i, w in enumerate(words)])])
+    long = texts(build_cues(t, CueOptions(long_lines=True)))
+    assert len(long) == 3 and long[-1] == "술에 담궈마셨을까요?"  # "…같은 동물을 / 술에" (사용자가 고른 자리)
+    assert not any(c.endswith("같은") or c.startswith("같은") for c in long)
+    # 16자에서는 자막 셋으로 나눌 방법이 "…두꺼비 같은 / 동물을…"뿐이라 (자막 수를 가장 적게가 먼저) 어색했다
+    assert any(c.endswith("같은") for c in texts(build_cues(t)))
+    assert texts(build_cues(t, CueOptions(long_lines=True, max_chars_per_line=16))) == texts(build_cues(t))

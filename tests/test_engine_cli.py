@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from clipcaption.engine import accel, cli, envs
-from clipcaption.engine.transcript import Segment, Transcript, Word
+from clipcaption.engine.transcript import Script, Segment, Transcript, Word
 
 
 @pytest.mark.parametrize(
@@ -129,8 +129,6 @@ def test_no_model_or_engine_choice(tmp_path):
 
 
 # ── 3-1단계: 언어 목록, 자막 옵션, 다시 만들기 ──
-
-import json  # noqa: E402
 
 from clipcaption.engine.options import CueOptions  # noqa: E402
 
@@ -702,3 +700,137 @@ def test_progress_printer_stage5_events():
     assert "약관" in text and "화자 없이 만듭니다" in text
     assert "화자 구분을(를) 그래픽카드로 하지 못해" in text
     assert "화자 구분: 2명" in text
+
+
+# ── 대본 참고 (6단계) ──
+
+
+def write_script(tmp_path, text="진행자: 게인아 조금만 기다려.\n(웃으며)\n오늘은 공포 게임 방송입니다.\n"):
+    path = tmp_path / "대본.txt"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def scripted_transcript(tmp_path, with_script=True):
+    words = [Word("게이나", 10.0, 10.3, 0.9, 0.9), Word("조금만", 10.4, 10.7, 0.9, 0.9), Word("기다려", 10.8, 11.1, 0.9, 0.9)]
+    transcript = Transcript("ko", [Segment(10.0, 11.1, "게이나 조금만 기다려", words, vad=0.9)], "whisperx", "large-v3",
+                            True)
+    if with_script:
+        transcript.script = Script("대본.txt", ["게인아 조금만 기다려.", "오늘은 공포 게임 방송입니다."])
+    path = tmp_path / "대본 방송.json"
+    path.write_text(json.dumps(transcript.to_dict(), ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def test_script_command_shows_how_the_script_was_read(tmp_path, capsys):
+    assert cli.main(["script", str(write_script(tmp_path))]) == 0
+    out = capsys.readouterr().out
+    assert "글이 있는 줄 2개 → 문장 2개" in out
+    assert "줄 앞 화자 이름 1개, 괄호 안 지문 1개" in out
+    assert "1. 게인아 조금만 기다려." in out and "2. 오늘은 공포 게임 방송입니다." in out
+
+
+def test_script_command_lists_first_sentences_only(tmp_path, capsys):
+    path = write_script(tmp_path, "".join(f"문장 {k}.\n" for k in range(1, 31)))
+    assert cli.main(["script", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "20. 문장 20." in out and "문장 21." not in out and "--all" in out
+    assert cli.main(["script", str(path), "--all"]) == 0
+    assert "30. 문장 30." in capsys.readouterr().out
+
+
+def test_script_command_bad_file(tmp_path, capsys):
+    path = tmp_path / "대본.hwp"
+    path.write_bytes(b"x")
+    assert cli.main(["script", str(path)]) == 1
+    assert "오류: 한글 파일(.hwp)은 읽을 수 없습니다" in capsys.readouterr().err
+
+
+def test_transcribe_sends_script(tmp_path, monkeypatch, capsys):
+    media = tmp_path / "a.mp4"
+    media.write_bytes(b"")
+    seen = {}
+
+    def fake_transcribe(request, on_event=None):
+        seen["request"] = request
+        return Transcript.from_dict(json.loads(scripted_transcript(tmp_path, with_script=False).read_text("utf-8")))
+
+    monkeypatch.setattr(cli, "transcribe", fake_transcribe)
+    out = tmp_path / "a.srt"
+    assert cli.main(["transcribe", str(media), "--script", str(write_script(tmp_path)), "-o", str(out)]) == 0
+    script = seen["request"].script
+    assert script.name == "대본.txt" and script.sentences == ["게인아 조금만 기다려.", "오늘은 공포 게임 방송입니다."]
+    assert str(tmp_path) not in json.dumps(script.sentences)  # 파일 이름만 (폴더 경로는 넣지 않음)
+
+
+def test_transcribe_script_problems_stop_before_ai(tmp_path, monkeypatch, capsys):
+    media = tmp_path / "a.mp4"
+    media.write_bytes(b"")
+    monkeypatch.setattr(cli, "transcribe", lambda *a, **k: pytest.fail("AI 를 돌리기 전에 멈춰야 함"))
+    assert cli.main(["transcribe", str(media), "--script", str(tmp_path / "없음.txt")]) == 1
+    assert "대본 파일을 찾을 수 없습니다" in capsys.readouterr().err
+    assert cli.main(["transcribe", str(media), "--script", str(write_script(tmp_path)), "--translate"]) == 2
+    assert "영어 번역 자막에는 대본을 함께 쓸 수 없습니다" in capsys.readouterr().err
+
+
+def test_rebuild_uses_saved_script_and_reports(tmp_path, capsys):
+    source = scripted_transcript(tmp_path)
+    out = tmp_path / "a.srt"
+    assert cli.main(["rebuild", str(source), "-o", str(out)]) == 0
+    err = capsys.readouterr().err
+    assert "대본 「대본.txt」 (대본 참고 교정): 문장 2개 중 1개를 말한 것으로 찾았습니다." in err
+    assert '건너뛴 대본 문장 1개: "오늘은 공포 게임 방송입니다."' in err
+    assert '대본 기준으로 고친 낱말 1곳: 0:10 "게이나" → "게인아"' in err
+    assert srt_texts(out) == ["게인아 조금만 기다려"]
+
+    out = tmp_path / "b.srt"
+    assert cli.main(["rebuild", str(source), "-o", str(out), "--preset", "대본 그대로"]) == 0
+    err = capsys.readouterr().err
+    assert "(대본 그대로 사용)" in err and "받아 적은 말의 시간을 옮겨 썼습니다" in err
+    assert srt_texts(out) == ["게인아 조금만 기다려."]
+    assert cli.main(["rebuild", str(source), "-o", str(out), "--preset", "대본 그대로", "--script-adlibs"]) == 0
+    assert srt_texts(out) == ["게인아 조금만 기다려."]
+    capsys.readouterr()
+
+    out = tmp_path / "c.srt"
+    assert cli.main(["rebuild", str(source), "-o", str(out), "--no-script"]) == 0
+    assert "대본" not in capsys.readouterr().err
+    assert srt_texts(out) == ["게이나 조금만 기다려"]
+
+
+def test_rebuild_with_new_script(tmp_path, capsys):
+    source = scripted_transcript(tmp_path, with_script=False)
+    out = tmp_path / "a.srt"
+    assert cli.main(["rebuild", str(source), "-o", str(out), "--script", str(write_script(tmp_path)),
+                     "--script-mode", "use"]) == 0
+    err = capsys.readouterr().err
+    assert "대본을 새로 넣어 AI 없이 만듭니다" in err
+    assert srt_texts(out) == ["게인아 조금만 기다려."]
+
+
+def test_script_mode_without_script_is_explained(tmp_path, capsys):
+    source = scripted_transcript(tmp_path, with_script=False)
+    assert cli.main(["rebuild", str(source), "-o", str(tmp_path / "a.srt"), "--preset", "대본 그대로"]) == 0
+    assert "'대본 그대로 사용'은 대본이 있어야 합니다" in capsys.readouterr().err
+    with pytest.raises(SystemExit):  # 둘 중 하나만
+        cli.main(["rebuild", str(source), "-o", str(tmp_path / "b.srt"), "--no-script", "--script", "x.txt"])
+
+
+def test_unrelated_script_is_reported(tmp_path, capsys):
+    source = scripted_transcript(tmp_path, with_script=False)
+    path = write_script(tmp_path, "내일은 비가 온대요.\n")
+    assert cli.main(["rebuild", str(source), "-o", str(tmp_path / "a.srt"), "--script", str(path)]) == 0
+    assert "이 영상의 대본인지" in capsys.readouterr().err
+
+
+def test_script_report_counts_cut_readings():
+    from clipcaption.engine.script import ScriptResult
+
+    lines = cli.describe_script(ScriptResult([], mode="use", sentences=3, spoken=2, fragments=2, dropped_words=5),
+                                "대본.txt")
+    assert "    끊고 다시 읽은 짧은 곳 2곳은 읽은 데까지 대본 글로 넣었습니다." in lines
+    assert any("대본에 없는 말 5낱말은 넣지 않았습니다" in line for line in lines)
+
+
+def test_script_mode_option():
+    assert options_for(["--script-mode", "use"]) == CueOptions(script_mode="use")

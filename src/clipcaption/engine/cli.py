@@ -18,6 +18,10 @@
     uv run clipcaption-engine token                      # 화자 구분용 Hugging Face 토큰 상태 (5단계)
     uv run clipcaption-engine token set                  # 토큰 저장 (붙여 넣기 — 화면에 보이지 않음)
     uv run clipcaption-engine token check | delete
+    uv run clipcaption-engine script 대본.txt            # 대본 파일을 어떻게 읽었는지 보기 (6단계)
+transcribe 에 --script 대본.txt 를 붙이면 대본 참고 (6단계 — .txt .md .rtf .docx .hwpx .srt .vtt). 쓰는 방법은
+--script-mode use(대본 그대로 사용) / correct(대본 참고 교정, 기본) — '대본 그대로' 프리셋은 use.
+rebuild 는 인식 결과에 저장된 대본을 쓴다 (--no-script 로 빼기, --script 새대본 으로 바꾸기).
 transcribe·rebuild 에 --preset 이름 을 주면 그 프리셋에서 시작하고, 함께 준 옵션이 그 위에 덮어쓴다.
 transcribe 에 --translate 를 붙이면 영어 번역 자막 (영어로만, 시간은 문장 단위 — SPEC.md 4.1 번역).
 transcribe·rebuild 에 --premiere 를 붙이면 Premiere용 (영상이 키프레임으로 시작하지 않아 Premiere가 앞부분을
@@ -42,14 +46,15 @@ from clipcaption.common import paths
 from clipcaption.common.secrets import SecretStoreError
 from clipcaption.common.storage import SettingsError
 from clipcaption.engine import accel, audio, envs, hf_token, languages, presets, textlists
-from clipcaption.engine.cues import build_cues
+from clipcaption.engine.cues import build_cues, prepared_segments
 from clipcaption.engine.export import default_output_path
 from clipcaption.engine.export.srt import write_srt
 from clipcaption.engine.options import (
-    FRAME_RATES, NUMBER_STYLES, OPTION_LABELS, PROFANITY_MODES, PUNCTUATION_OPTIONS, SOUND_TAG_MODES,
-    SPEAKER_LABEL_MODES, SPEECH_SENSITIVITY_VAD, CueOptions, OptionError, RecognitionOptions, changed_fields,
-    describe_value,
+    CHOICE_LABELS, FRAME_RATES, NUMBER_STYLES, OPTION_LABELS, PROFANITY_MODES, PUNCTUATION_OPTIONS, SCRIPT_MODES,
+    SOUND_TAG_MODES, SPEAKER_LABEL_MODES, SPEECH_SENSITIVITY_VAD, CueOptions, OptionError, RecognitionOptions,
+    changed_fields, describe_value,
 )
+from clipcaption.engine.script import ScriptError, ScriptResult, apply_script, load_script
 from clipcaption.engine.speakers import DEFAULT_LABEL, SpeakerChoices, summarize
 from clipcaption.engine.speechcheck import Selection, select_segments
 from clipcaption.engine.transcribe import TranscribeError, TranscribeRequest, transcribe
@@ -67,6 +72,7 @@ STAGE_TEXT = {
     "align": "단어마다 시간 맞추는 중",
     "relisten": "빠진 말 다시 듣는 중",
     "diarize": "화자 구분 중 (누가 말했는지)",
+    "script_align": "대본 글에 단어 시간 맞추는 중",
 }
 
 # 화자 구분을 하지 못한 이유 (작업 프로세스의 diarize_unavailable 경고)
@@ -261,12 +267,19 @@ def cmd_transcribe(args) -> int:
     recognition = recognition_from_args(args, preset.recognition if preset else None)
     lists = textlists.load_text_lists()
     speakers = speaker_choices_from_args(args)
+    script = load_script(Path(args.script).expanduser()).script if args.script else None
+    if script is not None and args.translate:
+        print("영어 번역 자막에는 대본을 함께 쓸 수 없습니다 (대본은 말소리의 언어로 된 자막에 씁니다).", file=sys.stderr)
+        return 2
+    if script is None and options.script_mode == "use":
+        print("참고: '대본 그대로 사용'은 대본 파일이 있어야 합니다 (--script 대본.txt). 대본 없이 만듭니다.",
+              file=sys.stderr)
     if recognition.diarize and not token_ready():
         print("참고: 화자 구분 모델을 받으려면 Hugging Face 토큰이 필요합니다 (token set). "
               "이미 받아 두었으면 토큰 없이도 됩니다.", file=sys.stderr)
     request = TranscribeRequest(
         media=media, language=args.language, translate=args.translate, start=args.start, end=args.end,
-        device=args.device, recognition=recognition, relisten=not args.no_relisten,
+        device=args.device, recognition=recognition, relisten=not args.no_relisten, script=script,
     )
     printer = ProgressPrinter(translate=args.translate)
     transcript = transcribe(request, on_event=printer)
@@ -275,6 +288,7 @@ def cmd_transcribe(args) -> int:
     if args.json:
         Path(args.json).write_text(json.dumps(transcript.to_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
     report_transcript(transcript, options, speakers)
+    report_script(transcript, options)
     cues = build_cues(transcript, options, cut_front=premiere_cut(transcript, args.premiere), lists=lists,
                       speakers=speakers)
     output = Path(args.output).expanduser() if args.output else default_output_path(media, ".srt")
@@ -297,12 +311,23 @@ def cmd_rebuild(args) -> int:
     except (ValueError, TypeError, AttributeError) as error:
         print(f"인식 결과 파일을 읽지 못했습니다: {error}", file=sys.stderr)
         return 1
+    if args.no_script:
+        transcript.script = None
+    elif args.script:
+        transcript.script = load_script(Path(args.script).expanduser()).script
+        if options.script_mode == "use" and transcript.aligned:
+            print("참고: 대본을 새로 넣어 AI 없이 만듭니다 — 대본 글의 단어 시간은 받아 적은 말에서 옮겨 씁니다. "
+                  "소리에 맞춰 더 정밀하게 하려면 transcribe --script 로 받아 적으세요.", file=sys.stderr)
+    if transcript.script is None and options.script_mode == "use":
+        print("참고: '대본 그대로 사용'은 대본이 있어야 합니다 (이 인식 결과에는 대본이 없음 — --script 대본.txt). "
+              "대본 없이 만듭니다.", file=sys.stderr)
     recognition = preset.recognition if preset is not None else RecognitionOptions()
     if replace(recognition, diarize=False) != RecognitionOptions():
         print("참고: 이 프리셋의 고급 옵션(음성 감지 민감도·인식 힌트)은 받아 적을 때 쓰는 것이라 "
               "rebuild 에는 쓰이지 않습니다.", file=sys.stderr)
     cleanup_notes(transcript, options)
     report_transcript(transcript, options, speakers, wanted_speakers=recognition.diarize)
+    report_script(transcript, options)
     cues = build_cues(transcript, options, cut_front=premiere_cut(transcript, args.premiere), lists=lists,
                       speakers=speakers)
     output = Path(args.output).expanduser() if args.output else default_output_path(source, ".srt")
@@ -326,6 +351,10 @@ def describe_selection(selection: Selection) -> list[str]:
         lines.append(f"빠진 말 {len(selection.added)}개를 다시 들어 넣었습니다: "
                      + ", ".join(f"\"{s.text.strip()}\"" for s in selection.added[:5])
                      + (" …" if len(selection.added) > 5 else ""))
+    if selection.retakes:
+        lines.append(f"끊고 다시 읽은 곳 {len(selection.retakes)}곳을 나눠 다시 들은 말로 바꿨습니다: "
+                     + ", ".join(" / ".join(p.text.strip() for p in parts) for _seg, parts in selection.retakes[:3])
+                     + (" …" if len(selection.retakes) > 3 else ""))
     if selection.replaced:
         lines.append(f"시간이 틀렸던 문장 {len(selection.replaced)}개를 다시 들은 시간으로 바꿨습니다: "
                      + ", ".join(f"\"{new.text.strip()}\"" for _old, new in selection.replaced[:5]))
@@ -333,6 +362,10 @@ def describe_selection(selection: Selection) -> list[str]:
     if dropped:
         lines.append(f"말소리가 없는 곳(배경음악·효과음)에 적힌 글 {len(dropped)}개를 뺐습니다: "
                      + ", ".join(f"\"{s.text.strip()}\"" for s in dropped[:5]) + (" …" if len(dropped) > 5 else ""))
+    if selection.unvoiced:
+        lines.append(f"목소리가 없거나 너무 짧은 곳에 붙어 있던 낱말 {len(selection.unvoiced)}개를 뺐습니다 (끊고 다시 읽은 말): "
+                     + ", ".join(f"\"{w.text.strip()}\"" for w in selection.unvoiced[:5])
+                     + (" …" if len(selection.unvoiced) > 5 else ""))
     return lines
 
 
@@ -367,6 +400,65 @@ def report_transcript(transcript: Transcript, options: CueOptions, speakers: Spe
     if len(summary) > 1 and not speakers.excluded and not speakers.names:
         print("    화자를 빼려면 --exclude-speaker 번호, 이름을 붙이려면 --speaker-name 번호=이름 "
               "(rebuild 로 AI 없이 다시 만들 수 있음)", file=sys.stderr)
+
+
+def describe_script(result: ScriptResult, name: str) -> list[str]:
+    """대본 반영 결과 (SPEC.md 4.1 '6단계에서 정한 기본값과 동작')"""
+    mode = CHOICE_LABELS["script_mode"].get(result.mode, result.mode)
+    lines = []
+    if result.note:
+        lines.append(f"참고: {result.note}")
+    lines.append(f"대본 「{name}」 ({mode}): 문장 {result.sentences}개 중 {result.spoken}개를 말한 것으로 찾았습니다.")
+    if not result.spoken:
+        lines.append("    대본과 받아 적은 말이 맞는 곳이 없습니다 — 이 영상의 대본인지, 언어가 맞는지 확인하세요.")
+        return lines
+    if result.retakes:
+        lines.append(f"    같은 문장을 여러 번 읽은 곳(대본 문장 {result.retakes}개)도 읽은 곳마다 대본과 맞췄습니다.")
+    if result.skipped:
+        lines.append(f"    말하지 않은 것으로 보고 건너뛴 대본 문장 {len(result.skipped)}개: "
+                     + ", ".join(f"\"{x}\"" for x in result.skipped[:4]) + (" …" if len(result.skipped) > 4 else ""))
+    if result.changes:
+        what = "대본 기준으로 고친 낱말" if result.mode == "correct" else "받아 적은 글과 달라 대본 글로 쓴 낱말"
+        lines.append(f"    {what} {len(result.changes)}곳: "
+                     + ", ".join(f"{time_text(at)} \"{before}\" → \"{after}\"" for at, before, after in result.changes[:6])
+                     + (" …" if len(result.changes) > 6 else ""))
+    if result.mode == "use" and result.mapped_pieces:
+        lines.append(f"    대본 글 {result.aligned_pieces + result.mapped_pieces}조각 중 {result.mapped_pieces}조각은 소리에 맞춘 "
+                     "단어 시간이 없어 받아 적은 말의 시간을 옮겨 썼습니다.")
+    if result.kept_words:
+        lines.append(f"    대본에 없는 말 {result.kept_words}낱말은 받아 적은 대로 두었습니다.")
+    if result.fragments:
+        lines.append(f"    끊고 다시 읽은 짧은 곳 {result.fragments}곳은 읽은 데까지 대본 글로 넣었습니다.")
+    if result.dropped_words:
+        lines.append(f"    대본에 없는 말 {result.dropped_words}낱말은 넣지 않았습니다 (대본 글만 — 애드리브를 남기려면 "
+                     "--script-adlibs).")
+    return lines
+
+
+def report_script(transcript: Transcript, options: CueOptions) -> None:
+    """대본을 넣었으면 대본을 어떻게 반영했는지 알려 준다"""
+    if transcript.script is None:
+        return
+    result = apply_script(transcript, prepared_segments(transcript), options.script_mode,
+                          "" if transcript.joins_without_spaces else " ", options.script_adlibs)
+    for line in describe_script(result, transcript.script.name):
+        print(line, file=sys.stderr)
+
+
+def cmd_script(args) -> int:
+    """대본 파일을 어떻게 읽었는지 보여 준다 (받아 적기 전에 확인용)"""
+    loaded = load_script(Path(args.file).expanduser())
+    removed = loaded.removed
+    print(f"대본 「{loaded.script.name}」: 글이 있는 줄 {loaded.lines}개 → 문장 {len(loaded.script.sentences)}개")
+    names = {"speaker": "줄 앞 화자 이름", "direction": "괄호 안 지문", "time": "줄 앞 시간 표시"}
+    if removed:
+        print("  말하지 않는 글로 보고 뺀 것: " + ", ".join(f"{names[k]} {v}개" for k, v in removed.items()))
+    shown = loaded.script.sentences if args.all else loaded.script.sentences[:20]
+    for k, sentence in enumerate(shown, start=1):
+        print(f"  {k:>4}. {sentence}")
+    if len(shown) < len(loaded.script.sentences):
+        print("  … (모두 보려면 --all)")
+    return 0
 
 
 def premiere_cut(transcript: Transcript, premiere: bool) -> float:
@@ -419,7 +511,9 @@ _CUE_ARGUMENTS: list[tuple[str, str, dict]] = [
                                   help="숫자 표기 (한국어): keep 그대로 / digits \"삼십 분\"→\"30분\" / hangul \"30분\"→\"삼십 분\"")),
     ("--sound-tags", "sound_tags", dict(choices=SOUND_TAG_MODES, help="소리 태그 (웃음)·[음악]·♪: keep 유지 / remove 제거")),
     ("--max-chars", "max_chars_per_line", dict(type=_int_or_off, metavar="N", help="줄당 최대 글자 수 (0 = 언어별 기본 — 한국어 16)")),
-    ("--max-lines", "max_lines", dict(type=int, metavar="N", help="자막 하나의 최대 줄 수 (기본 2)")),
+    ("--max-lines", "max_lines", dict(type=int, metavar="N", help="자막 하나의 최대 줄 수 (기본 1)")),
+    ("--long-lines", "long_lines", dict(action=_BOOL, help="한 줄 길게: 언어별 기본 글자 수를 한국어 16 → 24자로 "
+                                                         "(일본어 13 → 20, 중국어 16 → 24. 대본 프리셋은 켜짐)")),
     ("--natural-breaks", "natural_breaks", dict(action=_BOOL, help="자연스러운 줄바꿈 (기본: 켜짐. 끄면 길이만 보고 나눔)")),
     ("--balance", "balance_lines", dict(action=_BOOL, help="줄 길이 균형 (기본: 켜짐. 끄면 윗줄부터 채움)")),
     ("--sentence-split", "sentence_split", dict(action=_BOOL, help="문장 단위 분리 (기본: 켜짐)")),
@@ -440,10 +534,17 @@ _CUE_ARGUMENTS: list[tuple[str, str, dict]] = [
     ("--speaker-split", "speaker_split", dict(action=_BOOL, help="화자가 바뀌면 새 자막 (기본: 켜짐)")),
     ("--dash", "speaker_dash", dict(action=_BOOL,
                                     help="대시 표시: 짧게 주고받는 두 화자의 말을 한 자막에 \"- 안녕\" / \"- 반가워\" (기본: 꺼짐)")),
+    ("--script-mode", "script_mode", dict(choices=SCRIPT_MODES,
+                                          help="대본 쓰는 방법 (대본을 넣었을 때): use 대본 그대로 사용 / "
+                                               "correct 대본 참고 교정 — 틀린 낱말만 고침 (기본)")),
+    ("--script-adlibs", "script_adlibs", dict(action=_BOOL,
+                                              help="대본 그대로 사용에서 대본에 없는 4음절 이상 말(애드리브)을 받아 적은 "
+                                                   "대로 남김 (기본: 꺼짐 — 대본 글만)")),
 ]
 
 _TEXT_OPTIONS = ("remove_fillers", "remove_repeats", "profanity", "apply_replacements", "numbers", "sound_tags")
 _SPEAKER_OPTIONS = ("speaker_labels", "speaker_split", "speaker_dash")
+_SCRIPT_OPTIONS = ("script_mode", "script_adlibs")
 
 
 def _dest(flag: str) -> str:
@@ -454,10 +555,12 @@ def add_cue_option_arguments(parser: argparse.ArgumentParser) -> None:
     text = parser.add_argument_group("텍스트 정리 (SPEC.md 4.1)")
     group = parser.add_argument_group("자막 옵션 (SPEC.md 4.1)")
     speaker = parser.add_argument_group("화자 옵션 — 화자 구분을 한 결과에만 (SPEC.md 4.1)")
+    script = parser.add_argument_group("대본 — 대본을 넣었을 때만 (SPEC.md 4.1)")
     group.add_argument("--remove-punctuation", type=parse_punctuation, default=None, metavar="부호",
                        help='뺄 문장부호 (예: ".," → 마침표·쉼표 빼기, ".,?!" → 모두 빼기, "" → 모두 넣기)')
     for flag, name, settings in _CUE_ARGUMENTS:
-        target = text if name in _TEXT_OPTIONS else speaker if name in _SPEAKER_OPTIONS else group
+        target = (text if name in _TEXT_OPTIONS else speaker if name in _SPEAKER_OPTIONS
+                  else script if name in _SCRIPT_OPTIONS else group)
         target.add_argument(flag, dest=_dest(flag), default=None, **settings)
 
 
@@ -722,6 +825,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"],
                       help="개발·시험용. 기본(auto): 컴퓨터에 맞춰 자동 (SPEC.md 3장)")
     p_tr.add_argument("--json", help="인식 결과(단어별 시간)를 JSON 으로도 저장 (rebuild 로 다시 쓸 수 있음)")
+    p_tr.add_argument("--script", metavar="대본", help="대본 파일 (.txt .md .rtf .docx .hwpx .srt .vtt) — 대본 참고 (6단계). "
+                                                    "쓰는 방법은 --script-mode")
     p_tr.add_argument("--no-relisten", action="store_true", help=argparse.SUPPRESS)  # 시험용: 빠진 말 다시 듣기 끄기
     add_preset_argument(p_tr)
     add_recognition_arguments(p_tr)
@@ -733,6 +838,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_re = sub.add_parser("rebuild", help="저장한 인식 결과(JSON)로 자막만 다시 만들기 (AI 를 다시 돌리지 않음)")
     p_re.add_argument("transcript", help="transcribe --json 으로 저장한 인식 결과")
     p_re.add_argument("-o", "--output", help="저장할 SRT 경로 (기본: 인식 결과와 같은 폴더, 같은 이름.srt)")
+    script_choice = p_re.add_mutually_exclusive_group()
+    script_choice.add_argument("--script", metavar="대본",
+                               help="이 대본으로 바꿔 만들기 (AI 없이 — 대본 글의 단어 시간은 받아 적은 말에서 옮김)")
+    script_choice.add_argument("--no-script", action="store_true", help="저장된 대본을 쓰지 않고 만들기")
     add_preset_argument(p_re)
     add_cue_option_arguments(p_re)
     add_speaker_choice_arguments(p_re)
@@ -752,6 +861,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_recognition_arguments(pr_save)
     add_cue_option_arguments(pr_save)
     p_pr.set_defaults(func=cmd_preset)
+
+    p_sc = sub.add_parser("script", help="대본 파일을 어떻게 읽었는지 보기 (받아 적기 전에 확인)")
+    p_sc.add_argument("file", help="대본 파일 (.txt .md .rtf .docx .hwpx .srt .vtt)")
+    p_sc.add_argument("--all", action="store_true", help="문장을 모두 보기 (기본: 앞 20개)")
+    p_sc.set_defaults(func=cmd_script)
 
     p_tok = sub.add_parser("token", help="화자 구분용 Hugging Face 토큰 (보기·저장·확인·지우기)")
     tok_sub = p_tok.add_subparsers(dest="action")
@@ -801,7 +915,7 @@ def main(argv: list[str] | None = None) -> int:
     except OptionError as error:
         print(f"옵션 오류: {error}", file=sys.stderr)
         return 2
-    except (SettingsError, SecretStoreError) as error:
+    except (SettingsError, SecretStoreError, ScriptError) as error:
         print(f"오류: {error}", file=sys.stderr)
         return 1
     except (TranscribeError, envs.EngineEnvError, accel.UnsupportedComputer) as error:
