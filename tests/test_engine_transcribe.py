@@ -1097,7 +1097,7 @@ def test_transcribe_with_script_aligns_script_text(fake_engine, tmp_path):
     assert [w.text for w in piece.words] == ["안녕", "하세요", "여러분."]
     stages = [e.get("stage") for e in events if e["event"] == "stage"]
     assert stages[-1] == "script_align"
-    assert build_cues(transcript, CueOptions(script_mode="use"))[0].text == "안녕 하세요 여러분."
+    assert build_cues(transcript, CueOptions(script_mode="use", keep_period=True))[0].text == "안녕 하세요 여러분."
     assert build_cues(transcript)[0].text == "안녕 하세요"  # 대본 참고 교정: 받아 적지 못한 말은 넣지 않음
 
 

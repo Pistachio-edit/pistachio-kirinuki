@@ -298,7 +298,7 @@ def test_candidate_in_a_gap_between_words_goes_into_the_sentence():
     assert texts(selection.segments) == ["오늘 제가 오늘 제가 들려드릴 이야기는 세 가지입니다."]
     assert texts(selection.added) == ["제가 오늘"] and selection.rejected == []
     cues = build_cues(t, CueOptions(max_lines=2))
-    assert [c.text.replace("\n", " ") for c in cues] == ["오늘 제가", "오늘 제가 들려드릴 이야기는 세 가지입니다."]
+    assert [c.text.replace("\n", " ") for c in cues] == ["오늘 제가", "오늘 제가 들려드릴 이야기는 세 가지입니다"]
 
 
 def test_repeated_word_in_a_gap_is_not_a_duplicate():

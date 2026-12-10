@@ -787,9 +787,9 @@ def test_rebuild_uses_saved_script_and_reports(tmp_path, capsys):
     assert cli.main(["rebuild", str(source), "-o", str(out), "--preset", "대본 그대로"]) == 0
     err = capsys.readouterr().err
     assert "(대본 그대로 사용)" in err and "받아 적은 말의 시간을 옮겨 썼습니다" in err
-    assert srt_texts(out) == ["게인아 조금만 기다려."]
+    assert srt_texts(out) == ["게인아 조금만 기다려"]
     assert cli.main(["rebuild", str(source), "-o", str(out), "--preset", "대본 그대로", "--script-adlibs"]) == 0
-    assert srt_texts(out) == ["게인아 조금만 기다려."]
+    assert srt_texts(out) == ["게인아 조금만 기다려"]
     capsys.readouterr()
 
     out = tmp_path / "c.srt"
@@ -805,7 +805,7 @@ def test_rebuild_with_new_script(tmp_path, capsys):
                      "--script-mode", "use"]) == 0
     err = capsys.readouterr().err
     assert "대본을 새로 넣어 AI 없이 만듭니다" in err
-    assert srt_texts(out) == ["게인아 조금만 기다려."]
+    assert srt_texts(out) == ["게인아 조금만 기다려"]
 
 
 def test_script_mode_without_script_is_explained(tmp_path, capsys):

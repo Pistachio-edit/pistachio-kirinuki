@@ -278,4 +278,5 @@ def test_sentence_split_kept_after_removing_filler_with_period():
     transcript = Transcript("ko", [Segment(0.0, 3.0, "알았어 음. 가자.", [
         Word("알았어", 0.0, 1.2), Word("음.", 1.3, 1.6), Word("가자.", 1.7, 3.0),
     ])], aligned=True)
-    assert [c.text for c in build_cues(transcript, CueOptions(remove_fillers=True))] == ["알았어.", "가자."]
+    assert [c.text for c in build_cues(transcript, CueOptions(remove_fillers=True, keep_period=True))] == ["알았어.", "가자."]
+    assert [c.text for c in build_cues(transcript, CueOptions(remove_fillers=True))] == ["알았어", "가자"]  # 기본: 마침표 빼기

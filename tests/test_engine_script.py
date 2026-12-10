@@ -561,7 +561,8 @@ def cue_texts(t, **options):
 def test_build_cues_with_script():
     t = transcript()
     assert "게인아 조금만 기다려" in cue_texts(t)[0]  # 기본은 대본 참고 교정
-    assert cue_texts(t, script_mode="use")[0].startswith("게인아 조금만 기다려.")
+    assert cue_texts(t, script_mode="use", keep_period=True)[0].startswith("게인아 조금만 기다려.")  # 대본 글 그대로
+    assert cue_texts(t, script_mode="use")[0].startswith("게인아 조금만 기다려")  # 마침표는 기본으로 뺌
     t.script = None
     assert "게이나" in cue_texts(t, script_mode="use")[0]  # 대본이 없으면 받아 적은 그대로
 
@@ -570,7 +571,7 @@ def test_script_sentence_split_by_adlib_is_not_a_sentence_end():
     """애드리브가 나눈 대본 문장의 앞부분 뒤는 문장 끝이 아니다 — 자막을 거기서 억지로 나누지 않는다"""
     t = transcript(["이거 진짜 무섭다 빨리 나가자."], [seg(40.0, "이거 진짜 무섭다 아 저기 뭐야 저거 빨리 나가자")])
     cues = cue_texts(t, script_mode="use", script_adlibs=True, max_lines=2)
-    assert [c.replace("\n", " ") for c in cues] == ["이거 진짜 무섭다 아 저기 뭐야 저거 빨리 나가자."]
+    assert [c.replace("\n", " ") for c in cues] == ["이거 진짜 무섭다 아 저기 뭐야 저거 빨리 나가자"]
 
 
 def test_script_preset_uses_script_text():

@@ -143,7 +143,8 @@ class CueOptions:
     sound_tags: str = "keep"  # 소리 태그 (웃음)·[음악]·♪: keep / remove
 
     # ── 문장부호: 각각 넣기(True) / 빼기(False) ──
-    keep_period: bool = True
+    # 2026-12-10 사용자 결정: 모든 프리셋 기본 마침표 없음 (넷플릭스 한국어 자막처럼). 켜면 넣는다
+    keep_period: bool = False
     keep_comma: bool = True
     keep_question: bool = True
     keep_exclamation: bool = True

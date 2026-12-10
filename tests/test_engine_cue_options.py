@@ -98,7 +98,9 @@ def test_natural_break_prefers_sentence_end_when_splitting_cues():
     """한 구간 안에 두 문장이 있고 자막 두 개로 나눠야 하면, 문장 끝에서 나눈다"""
     t = Transcript("ko", [seg([("잠깐만", 0.0, 0.4), ("기다려.", 0.45, 0.9), ("내가", 0.95, 1.1),
                                ("금방", 1.15, 1.4), ("가서", 1.45, 1.7), ("갖다줄게", 1.75, 2.2)])])
-    cues = build_cues(t, CueOptions(max_chars_per_line=10, max_lines=1, sentence_split=False))
+    cues = build_cues(t, CueOptions(max_chars_per_line=9, max_lines=1, sentence_split=False))
+    assert texts(cues)[0] == "잠깐만 기다려"  # 마침표는 기본으로 빼도 나누기는 빼기 전의 부호로 정한다
+    cues = build_cues(t, CueOptions(max_chars_per_line=10, max_lines=1, sentence_split=False, keep_period=True))
     assert texts(cues)[0] == "잠깐만 기다려."
 
 
@@ -203,9 +205,9 @@ def test_english_natural_break_with_long_lines():
     (Mac 음성 합성 시험: 'I think the first boss is in the / basement, …' 가 나왔었다)"""
     words = "I think the first boss is in the basement, so let's be careful.".split()
     t = Transcript("en", [seg([(w, i * 0.3, i * 0.3 + 0.25) for i, w in enumerate(words)])])
-    assert texts(build_cues(t, CueOptions(max_lines=2))) == ["I think the first boss is in the basement,\nso let's be careful."]
+    assert texts(build_cues(t, CueOptions(max_lines=2))) == ["I think the first boss is in the basement,\nso let's be careful"]
     assert texts(build_cues(t, CueOptions(natural_breaks=False, max_lines=2))) == [
-        "I think the first boss is in the\nbasement, so let's be careful."
+        "I think the first boss is in the\nbasement, so let's be careful"
     ]
 
 

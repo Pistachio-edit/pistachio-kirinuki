@@ -557,7 +557,7 @@ def add_cue_option_arguments(parser: argparse.ArgumentParser) -> None:
     speaker = parser.add_argument_group("화자 옵션 — 화자 구분을 한 결과에만 (SPEC.md 4.1)")
     script = parser.add_argument_group("대본 — 대본을 넣었을 때만 (SPEC.md 4.1)")
     group.add_argument("--remove-punctuation", type=parse_punctuation, default=None, metavar="부호",
-                       help='뺄 문장부호 (예: ".," → 마침표·쉼표 빼기, ".,?!" → 모두 빼기, "" → 모두 넣기)')
+                       help='뺄 문장부호 (기본: "." 마침표만 빼기. 예: ".," → 마침표·쉼표 빼기, ".,?!" → 모두 빼기, "" → 모두 넣기)')
     for flag, name, settings in _CUE_ARGUMENTS:
         target = (text if name in _TEXT_OPTIONS else speaker if name in _SPEAKER_OPTIONS
                   else script if name in _SCRIPT_OPTIONS else group)
